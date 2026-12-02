@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BUZZ_APP_REF: 51d63954c074e94497dc030b54a204d34b7471be
+
+jobs:
+  unit-and-e2e:
+    name: Unit, E2E, and reproducible archive
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Run unit and E2E tests
+        run: node --test test/*.test.mjs
+      - name: Build reproducible distribution archive
+        run: |
+          python3 package.py "$RUNNER_TEMP/agent-stats.zip"
+          python3 package.py "$RUNNER_TEMP/agent-stats-check.zip"
+          cmp "$RUNNER_TEMP/agent-stats.zip" "$RUNNER_TEMP/agent-stats-check.zip"
+          cd "$RUNNER_TEMP"
+          sha256sum agent-stats.zip > agent-stats.zip.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-stats-distribution
+          path: |
+            ${{ runner.temp }}/agent-stats.zip
+            ${{ runner.temp }}/agent-stats.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  browser:
+    name: Browser E2E against Buzz web build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: block/buzz-app
+          ref: ${{ env.BUZZ_APP_REF }}
+          path: buzz-app
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Enable pnpm
+        run: |
+          corepack enable
+          corepack prepare "$(node -p "require('./buzz-app/package.json').packageManager")" --activate
+      - name: Install Buzz dependencies
+        working-directory: buzz-app
+        run: pnpm install --frozen-lockfile
+      - name: Install Chromium
+        working-directory: buzz-app
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Run browser tests
+        run: test/run.sh buzz-app
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: agent-stats-test-results
+          path: buzz-app/test-results
+          if-no-files-found: ignore
+          retention-days: 14

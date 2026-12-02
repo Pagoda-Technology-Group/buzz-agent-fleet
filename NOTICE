@@ -1,0 +1,14 @@
+Agent Stats & Agent Fleet plugin for Buzz
+Copyright 2026 Pagoda Technology Group
+
+This product includes software originally developed by 0xnfrith and contributors
+in https://github.com/0xnfrith/buzz-plugins (plugins/agent-stats), licensed
+under the Apache License, Version 2.0.
+
+Modifications by Pagoda Technology Group (2026):
+- Added the Agent Fleet overview, live turn detail, searchable tool-call log,
+  24-hour activity strip, turns-per-hour histogram, and Today/7-day metrics.
+- Added client-side defense-in-depth secret redaction before local persistence,
+  strict avatar URL validation with referrerPolicy="no-referrer", per-agent
+  indexing, throttled pruning, and IndexedDB durability/lifecycle fixes.
+- Packaged as a standalone Buzz plugin repository with an expanded E2E test suite.
