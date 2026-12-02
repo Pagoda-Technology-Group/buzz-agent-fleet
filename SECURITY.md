@@ -2,7 +2,7 @@
 
 ## Local-only design
 
-- `buzz-agent-stats` publishes nothing to any Nostr relay and makes zero outbound network requests of its own.
+- `buzz-agent-fleet` publishes nothing to any Nostr relay and makes zero outbound network requests of its own.
 - Agent telemetry is read strictly from the decrypted observer stream that Buzz Desktop already exposes to plugins (`ctx.relay.snapshot().session.agentActivity`). The plugin never reads private keys.
 - Agent avatar images require a valid `https://` URL with no embedded credentials and render with `referrerPolicy="no-referrer"`.
 
@@ -16,4 +16,4 @@ Pattern-based scrubbing is defense-in-depth, not a formal guarantee. Telemetry p
 
 ## Reporting a vulnerability
 
-Open a private security advisory on GitHub for `Pagoda-Technology-Group/buzz-agent-stats` or contact Pagoda Technology Group maintainers directly.
+Open a private security advisory on GitHub for `Pagoda-Technology-Group/buzz-agent-fleet` or contact Pagoda Technology Group maintainers directly.
