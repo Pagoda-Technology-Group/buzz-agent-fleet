@@ -1,13 +1,14 @@
 {
   "id": "megatech.agent-stats",
-  "name": "Agent Stats",
+  "name": "Agent Fleet",
   "apiVersion": 1,
-  "description": "What each of your agents did today: turns, time working, commands run, last active and what it is doing now. Shown in the agent's profile and on one page.",
+  "description": "Fleet dashboard and per-agent breakouts for your Buzz agents: live state, underlying models, 24-hour activity, turns, commands, context windows, tool calls, and failure diagnostics.",
   "discovery": {
     "category": "agent-tools",
     "tags": [
       "Agents",
       "Activity",
+      "Fleet",
       "Stats"
     ]
   }

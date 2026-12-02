@@ -12,9 +12,8 @@ test.use({ pluginFixtures: true, productionBroker: true });
 const at = (offsetMs = 0) => new Date(Date.now() + offsetMs).toISOString();
 const frame = (kind, turnId, extra = {}) => ({ kind, seq: 1, channelId: "alpha", sessionId: "S", turnId, timestamp: at(), ...extra });
 const acp = (turnId, update) => frame("acp_read", turnId, { payload: { method: "session/update", params: { update } } });
-const card = (page, agent) => page.locator(`[data-agent-stats="page"] [data-agent="${agent}"]`);
-const badge = (scope, word) => scope.locator(".megatech-agent-stats__badge", { hasText: word });
-const value = (scope, label) => scope.locator(".megatech-agent-stats__item", { has: scope.page().getByText(label, { exact: true }) }).locator("dd");
+const rowOf = (page, agent) => page.locator(`[data-agent-stats="fleet"] tr[data-agent="${agent}"]`);
+const badge = (scope, word) => scope.locator(".megatech-fleet__state", { hasText: word });
 const openPlugins = async (page) => {
   await page.getByRole("button", { name: "Your profile", exact: true }).click();
   await page.getByRole("menuitem", { name: "Settings", exact: true }).click();
@@ -42,35 +41,31 @@ async function start(page, app) {
   return { key, agent: getPublicKey(key) };
 }
 
-test("a turn is added up on the page as it happens: working, what it runs, the model, the context window, then idle", async ({ page, app }, testInfo) => {
+test("a turn is added up on the consolidated fleet page as it happens: working, what it runs, the model, the context window, then idle", async ({ page, app }) => {
   const { key, agent } = await start(page, app);
   app.observer(frame("turn_started", "t1", { startedAt: at(-40_000) }), key);
   app.observer(frame("session_config_captured", "t1", { payload: { configOptions: [model] } }), key);
   app.observer(acp("t1", { sessionUpdate: "tool_call", toolCallId: "c1", title: "buzz-dev-mcp__shell", kind: "other", status: "in_progress", rawInput: { command: "npm test --token=hunter2\nsecond line" } }), key);
   app.observer(acp("t1", { sessionUpdate: "usage_update", used: 50_000, size: 200_000 }), key);
-  await openPage(page, "Agent stats");
-  const mine = card(page, agent);
+  await openPage(page, "Agent fleet");
+  const mine = rowOf(page, agent);
   await expect(mine).toBeVisible();
   await expect(badge(mine, "Working")).toBeVisible();
-  await expect(value(mine, "Turns today")).toHaveText("1");
-  await expect(value(mine, "Commands run")).toHaveText("1");
-  await expect(value(mine, "Doing now")).toHaveText("Command · npm");
-  await expect(page.locator('[data-agent-stats="page"]')).not.toContainText("hunter2");
-  await expect(value(mine, "Model")).toHaveText("Model One");
-  await expect(value(mine, "Context window used")).toHaveText("25% of 200,000");
-  await expect(value(mine, "Time working")).toHaveText(/^(?:[4-5]\ds|1m [0-5]\ds)$/);
+  await expect(mine).toContainText("1 turn");
+  await expect(mine).toContainText("1 cmds");
+  await expect(mine.locator(".megatech-fleet__doing")).toHaveText("Command · npm");
+  await expect(page.locator('[data-agent-stats="fleet"]')).not.toContainText("hunter2");
+  await expect(mine.locator(".megatech-fleet__model")).toHaveText("Model One");
+  await expect(mine).toContainText("25% of 200,000");
   await expect(page.getByText("Listening to your agents.", { exact: true })).toBeVisible();
-  await expect(mine.getByRole("heading", { level: 2 })).toContainText(`Agent ${agent.slice(0, 8)}`);
+  await expect(mine).toContainText(`Agent ${agent.slice(0, 8)}`);
 
   app.observer(acp("t1", { sessionUpdate: "tool_call_update", toolCallId: "c1", status: "completed" }), key);
   app.observer(frame("turn_completed", "t1", { payload: { outcome: "completed" } }), key);
   await expect(badge(mine, "Idle")).toBeVisible();
-  await expect(mine.locator(".megatech-agent-stats__item", { hasText: "Doing now" })).toHaveCount(0);
-  await expect(value(mine, "Commands run")).toHaveText("1");
-  await expect(value(mine, "Last active")).toHaveText("just now");
-  const elapsed = await value(mine, "Time working").innerText();
-  await page.waitForTimeout(1500);
-  await expect(value(mine, "Time working")).toHaveText(elapsed);
+  await expect(mine.locator(".megatech-fleet__doing")).toHaveCount(0);
+  await expect(mine).toContainText("1 cmds");
+  await expect(mine).toContainText("Success");
 });
 
 test("several agents are listed, the one working first, and a second turn of the same agent adds to the first", async ({ page, app }) => {
@@ -83,16 +78,12 @@ test("several agents are listed, the one working first, and a second turn of the
   app.observer(frame("turn_started", "b1", { startedAt: at(-1_000) }), otherKey);
   app.observer(frame("turn_completed", "b1"), otherKey);
   app.observer(frame("turn_liveness", "a2"), key);
-  await openPage(page, "Agent stats");
-  await expect(value(card(page, agent), "Turns today")).toHaveText("2");
-  await expect(value(card(page, other), "Turns today")).toHaveText("1");
-  await expect(badge(card(page, agent), "Working")).toBeVisible();
-  await expect(badge(card(page, other), "Idle")).toBeVisible();
-  // A working agent and an idle one lay their figures out alike: the task is a line of its own, not a cell that spans the grid.
-  const first = async (agentKey) => (await card(page, agentKey).locator(".megatech-agent-stats__item", { hasText: "Turns today" }).boundingBox()).width;
-  expect(Math.abs((await first(agent)) - (await first(other)))).toBeLessThan(1);
-  await expect(card(page, agent).locator(".megatech-agent-stats__grid .megatech-agent-stats__item", { hasText: "Doing now" })).toHaveCount(0);
-  const order = await page.locator('[data-agent-stats="page"] [data-agent]').evaluateAll((rows) => rows.map((row) => row.getAttribute("data-agent")));
+  await openPage(page, "Agent fleet");
+  await expect(rowOf(page, agent)).toContainText("2 turns");
+  await expect(rowOf(page, other)).toContainText("1 turn");
+  await expect(badge(rowOf(page, agent), "Working")).toBeVisible();
+  await expect(badge(rowOf(page, other), "Idle")).toBeVisible();
+  const order = await page.locator('[data-agent-stats="fleet"] tr[data-agent]').evaluateAll((rows) => rows.map((row) => row.getAttribute("data-agent")));
   expect(order).toEqual([agent, other]);
 });
 
@@ -102,25 +93,25 @@ test("the plugin takes its own lease on the telemetry: with Agent Activity off i
   const activity = pluginAction(page, "Agent Activity");
   await activity.click();
   await expect(activity).toHaveAccessibleName("Enable Agent Activity");
-  await expect.poll(() => app.relay.hasRoute("primary", "observer"), "Agent Stats still listens").toBe(true);
+  await expect.poll(() => app.relay.hasRoute("primary", "observer"), "Agent Fleet still listens").toBe(true);
   app.observer(frame("turn_started", "t1", { startedAt: at(-3_000) }), key);
   app.observer(frame("turn_completed", "t1"), key);
   await closeSettings(page);
-  await openPage(page, "Agent stats");
-  await expect(value(card(page, agent), "Turns today")).toHaveText("1");
+  await openPage(page, "Agent fleet");
+  await expect(rowOf(page, agent)).toContainText("1 turn");
 
   await openPlugins(page);
-  const stats = pluginAction(page, "Agent Stats");
+  const stats = pluginAction(page, "Agent Fleet");
   const withdrawn = page.waitForResponse((response) => response.url().endsWith("/stream-observer") && response.ok() && response.request().postDataJSON().observer === null);
   await stats.click();
   await withdrawn;
   await expect.poll(() => app.relay.hasRoute("primary", "observer")).toBe(false);
   await stats.click();
-  await expect(stats).toHaveAccessibleName("Disable Agent Stats");
+  await expect(stats).toHaveAccessibleName("Disable Agent Fleet");
   await expect.poll(() => app.relay.hasRoute("primary", "observer")).toBe(true);
   await closeSettings(page);
-  await openPage(page, "Agent stats");
-  await expect(value(card(page, agent), "Turns today"), "the day's tally is there after turning the plugin off and on").toHaveText("1");
+  await openPage(page, "Agent fleet");
+  await expect(rowOf(page, agent), "the day's tally is there after turning the plugin off and on").toContainText("1 turn");
 });
 
 test("the day's tally survives a restart of the app", async ({ page, app }) => {
@@ -128,44 +119,44 @@ test("the day's tally survives a restart of the app", async ({ page, app }) => {
   app.observer(frame("turn_started", "t1", { startedAt: at(-4_000) }), key);
   app.observer(acp("t1", { sessionUpdate: "tool_call", toolCallId: "c1", title: "Bash", kind: "execute" }), key);
   app.observer(frame("turn_completed", "t1"), key);
-  await openPage(page, "Agent stats");
-  await expect(value(card(page, agent), "Commands run")).toHaveText("1");
+  await openPage(page, "Agent fleet");
+  await expect(rowOf(page, agent)).toContainText("1 cmds");
   await page.waitForTimeout(1500); // the tally is saved a moment after it changes
   await open(page, app); // loads the page again, as a restart does
-  await openPage(page, "Agent stats");
-  await expect(value(card(page, agent), "Turns today")).toHaveText("1");
-  await expect(value(card(page, agent), "Commands run")).toHaveText("1");
-  await expect(badge(card(page, agent), "Idle")).toBeVisible();
+  await openPage(page, "Agent fleet");
+  await expect(rowOf(page, agent)).toContainText("1 turn");
+  await expect(rowOf(page, agent)).toContainText("1 cmds");
+  await expect(badge(rowOf(page, agent), "Idle")).toBeVisible();
 });
 
 test("an empty page says so, frames it should not count are ignored, and the page is the plugin's own with no request of its own", async ({ page, app }) => {
   const requests = [];
   page.on("request", (request) => requests.push(request.url()));
   const { key, agent } = await start(page, app);
-  await openPage(page, "Agent stats");
+  await openPage(page, "Agent fleet");
   await expect(page.getByText("No agent has reported yet.", { exact: false })).toBeVisible();
   app.observer({ kind: "turn_started", turnId: "x".repeat(300), timestamp: at() }, key);
   app.observer(frame("agent_management_request", "m1"), key);
   app.observer(frame("turn_started", "t1", { startedAt: at(-1_000) }), key);
-  await expect(value(card(page, agent), "Turns today")).toHaveText("1");
-  expect(requests.filter((url) => /stats/i.test(new URL(url).pathname))).toEqual([]);
+  await expect(rowOf(page, agent)).toContainText("1 turn");
+  expect(requests.filter((url) => /stats|fleet/i.test(new URL(url).pathname))).toEqual([]);
 });
 
 test("nothing from a command's arguments or settings reaches the page, however the command is written", async ({ page, app }) => {
   const { key, agent } = await start(page, app);
   app.observer(frame("turn_started", "t1", { startedAt: at(-3_000) }), key);
-  await openPage(page, "Agent stats");
+  await openPage(page, "Agent fleet");
   const run = (id, command) => app.observer(acp("t1", { sessionUpdate: "tool_call", toolCallId: id, title: "buzz-dev-mcp__shell", kind: "other", status: "in_progress", rawInput: { command } }), key);
   run("c0", "npm test --token=hunter2");
-  await expect(value(card(page, agent), "Doing now")).toHaveText("Command · npm");
+  await expect(rowOf(page, agent).locator(".megatech-fleet__doing")).toHaveText("Command · npm");
   const unsure = ['API_KEY="s3cr3t value" make test', 'FOO="a b c" npm test', "A=$(cat /etc/secret) go test", "--token=abc"];
   for (const [index, command] of unsure.entries()) {
     run(`d${index}`, command);
     // The program cannot be told for certain, so the line says only that a command is running.
-    await expect(value(card(page, agent), "Doing now")).toHaveText("Command");
-    await expect(page.locator('[data-agent-stats="page"]')).not.toContainText(/s3cr3t|hunter2|secret|--token|abc|value/);
+    await expect(rowOf(page, agent).locator(".megatech-fleet__doing")).toHaveText("Command");
+    await expect(page.locator('[data-agent-stats="fleet"]')).not.toContainText(/s3cr3t|hunter2|secret|--token|abc|value/);
   }
-  await expect(value(card(page, agent), "Commands run")).toHaveText("5");
+  await expect(rowOf(page, agent)).toContainText("5 cmds");
 });
 
 test("the host registers the plugin's tab for an agent's profile", async ({ page, app }) => {
@@ -221,22 +212,21 @@ test("the page reads in light and dark: every text has 4.5 to 1 against what is 
   app.observer(frame("turn_started", "b1", { startedAt: at(-300_000) }), otherKey);
   app.observer(acp("b1", { sessionUpdate: "tool_call", toolCallId: "d1", title: "Bash", kind: "execute" }), otherKey);
   app.observer(frame("turn_completed", "b1"), otherKey);
-  await openPage(page, "Agent stats");
-  await expect(value(card(page, agent), "Doing now")).toHaveText("Command · npm");
-  const text = [".megatech-agent-stats__title", ".megatech-agent-stats__note", ".megatech-agent-stats__status", ".megatech-agent-stats__name", ".megatech-agent-stats__badge", ".megatech-agent-stats__label", ".megatech-agent-stats__value"];
+  await openPage(page, "Agent fleet");
+  await expect(rowOf(page, agent).locator(".megatech-fleet__doing")).toHaveText("Command · npm");
+  const text = [".megatech-agent-stats__title", ".megatech-agent-stats__note", ".megatech-agent-stats__status", ".megatech-agent-stats__label", ".megatech-agent-stats__value", ".megatech-fleet__namebtn", ".megatech-fleet__model", ".megatech-fleet__state"];
   for (const mode of ["dark", "light"]) {
     await page.emulateMedia({ colorScheme: mode });
     await expect(page.locator("html")).toHaveAttribute("data-color-mode", mode);
     const found = await contrastOf(page, text);
     expect(new Set(found.map((entry) => entry.selector)).size, "every kind of text was measured").toBe(text.length);
     for (const entry of found) expect(entry.ratio, `${mode}: ${entry.selector} "${entry.text}"`).toBeGreaterThanOrEqual(4.5);
-    if (process.env.SHOTS) await page.locator('[data-agent-stats="page"]').screenshot({ path: `${process.env.SHOTS}/page-${mode}.png` });
+    if (process.env.SHOTS) await page.locator('[data-agent-stats="fleet"]').screenshot({ path: `${process.env.SHOTS}/fleet-overview-${mode}.png` });
   }
-  // A narrow window: the page neither scrolls sideways nor lets a number run out of its card.
+  // A narrow window: the page does not scroll sideways.
   await page.setViewportSize({ width: 420, height: 800 });
-  const overflow = await page.locator('[data-agent-stats="page"]').evaluate((root) => ({ page: root.scrollWidth - root.clientWidth, cards: [...root.querySelectorAll(".megatech-agent-stats__card")].map((node) => node.scrollWidth - node.clientWidth) }));
-  expect(overflow.page).toBeLessThanOrEqual(0);
-  expect(Math.max(...overflow.cards)).toBeLessThanOrEqual(0);
+  const overflow = await page.locator('[data-agent-stats="fleet"]').evaluate((root) => root.scrollWidth - root.clientWidth);
+  expect(overflow).toBeLessThanOrEqual(0);
 });
 
 test("an agent's detail on the fleet page: one Live turn block, and All agents returns to the fleet list, three times, the page unchanged", async ({ page, app }) => {

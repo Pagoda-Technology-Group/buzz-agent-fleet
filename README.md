@@ -1,26 +1,46 @@
-# Agent Stats & Agent Fleet (Buzz plugin)
+# Agent Fleet (Buzz plugin)
 
-Click one of your agents in Buzz and see what it did today: **turns**, **time working**, **commands run**, **last active**, **what it is doing now**, **model**, and **context window** — plus an **Agent fleet** dashboard showing every agent across your hosts, 24-hour activity strips, turns-per-hour histogram, live tool calls, searchable call history, failures, and Today / 7-day operational metrics.
+Monitor every Buzz agent you own from one workspace page and per-agent breakouts: live state, underlying model, 24-hour activity strips, turns-per-hour histogram, live tool calls, searchable call history, persisted failures, context window usage, and Today / 7-day operational metrics.
 
 ## What is included
 
+- **Agent fleet** page (one consolidated primary workspace view):
+  - Top KPI strip: online agents, working count, turns today, total working time, and commands run
+  - 24-hour turns-per-hour stacked histogram by medium (`DM`, `Channel`, `Job`, `Solo chat`) with time axis labels
+  - Host, medium, and failed-only filter chips with active count and reset control
+  - Fleet table showing every agent with authenticated avatar (or initials fallback), underlying model badge, host and harness label, state (`Working`, `Failed`, `Idle`, `Down` after 25 minutes without frames or heartbeats), live task (`Doing now`), context window usage, last result, 7-word summary, today's turns/time/commands, and 24-hour 15-minute activity strip
+- **Agent breakout** view (click an agent name or **Details**):
+  - Identity header with model, harness, host, medium, and full-width 24-hour activity strip
+  - Live turn banner while working, showing tool calls as they run
+  - Persisted last-error banner (survives Buzz restarts via IndexedDB) with error class and **Open conversation** action
+  - Segmented tabs for **Turns**, **Failures**, **Tool calls** (recent calls plus live search that jumps directly to the matching turn), and **Metrics** (Today vs. 7-day scorecard)
 - **Stats tab** on each agent's profile panel (after Activity)
-- **Agent stats** page listing every agent that has reported, busy agents first
-- **Agent fleet** page with:
-  - Agent state (`Working`, `Failed`, `Idle`, `Down` after 25 minutes without frames or heartbeats)
-  - Host, medium (`DM`, `#channel`, `Job`, `Solo chat`), and failed-only filters
-  - 24-hour 15-minute activity strips and fleet turns-per-hour stacked histogram
-  - Agent **Details** view with live tool calls, searchable retained tool calls, expanded turn facts, Today / 7-day metrics, failures, and "Open conversation" navigation
 
-![Agent stats page in dark theme](screenshots/page-dark.png)
+## Screenshots
 
-![Agent stats page in light theme](screenshots/page-light.png)
+### Fleet overview (dark and light themes)
 
-*Agents, keys, and metrics in the screenshots are synthetic.*
+![Agent fleet overview in dark theme](screenshots/fleet-overview-dark.png)
+
+![Agent fleet overview in light theme](screenshots/fleet-overview-light.png)
+
+### Agent breakout: live turn and expanded turn details
+
+![Agent detail view showing live turn and expanded turn facts](screenshots/agent-detail-dark.png)
+
+### Failure diagnostics and persisted error trace
+
+![Agent failure view showing last error banner and failed turn detail](screenshots/agent-failure-dark.png)
+
+### Tool call history and search
+
+![Agent tool call log and search view](screenshots/agent-tools-dark.png)
+
+*Agents, keys, hostnames, and metrics in all screenshots are synthetic.*
 
 ## Enriched fleet telemetry
 
-Standard Buzz observer telemetry powers basic stats and live activity. Enriched host labels, turn mediums, summaries, heartbeats, token counts, and retry metrics use additive `payload.dash` (v1) fields produced by a compatible telemetry bridge such as [`Pagoda-Technology-Group/buzz-seat-telemetry`](https://github.com/Pagoda-Technology-Group/buzz-seat-telemetry). The telemetry bridge is installed separately; see [the field contract](NOTES.md#the-fleet-page).
+Standard Buzz observer telemetry powers live activity, commands, context windows, and ACP model updates. Enriched host labels, turn mediums, summaries, heartbeats, bridge model labels, token counts, and retry metrics use additive `payload.dash` (v1) fields produced by a compatible telemetry bridge such as [`Pagoda-Technology-Group/buzz-seat-telemetry`](https://github.com/Pagoda-Technology-Group/buzz-seat-telemetry). Install the telemetry bridge separately; see [the field contract](NOTES.md#the-fleet-page).
 
 ## Install in Buzz
 
@@ -31,7 +51,7 @@ Standard Buzz observer telemetry powers basic stats and live activity. Enriched 
 https://github.com/Pagoda-Technology-Group/buzz-agent-stats
 ```
 
-3. Select **Agent Stats** and install. The plugin requests no external process, no network origin, and no filesystem permission.
+3. Select **Agent Fleet** and install. The plugin requests no external process, no network origin, and no filesystem permission.
 
 Alternatively, build a reproducible archive from a clean checkout and import the extracted `agent-stats` folder:
 
@@ -42,7 +62,7 @@ python3 package.py /path/outside/checkout/agent-stats.zip
 `package.py` refuses dirty checkouts and existing output files, outputs the archive SHA-256, and includes `manifest.json`, `plugin.js`, `README.md`, `NOTES.md`, `icon.png`, `LICENSE`, `NOTICE`, synthetic `screenshots/`, and `SOURCE.txt`.
 
 > [!NOTE]
-> This plugin retains the upstream plugin ID (`megatech.agent-stats`) for seamless upgrades. Buzz's plugin importer rejects installing an existing ID from a different source URL: back up or export device-local history before removing an older source and adding this repository.
+> This plugin retains the upstream plugin ID (`megatech.agent-stats`) so existing installations upgrade in place. Buzz's plugin importer rejects installing an existing ID from a different source URL: back up or export device-local history before removing an older source and adding this repository.
 
 ## Storage and privacy
 
@@ -52,7 +72,7 @@ python3 package.py /path/outside/checkout/agent-stats.zip
 
 ## Requirements
 
-- Buzz Desktop with `ctx.agents.registerTab` (present in `block/buzz-app` since `a65463acb`) and `session.agentActivity`. On older builds without `registerTab`, the pages still load without the profile tab.
+- Buzz Desktop with `ctx.agents.registerTab` (present in `block/buzz-app` since `a65463acb`) and `session.agentActivity`. On older builds without `registerTab`, the fleet page still loads without the profile tab.
 
 ## Tests
 
@@ -72,6 +92,6 @@ test/run.sh /path/to/block/buzz-app
 
 Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-Originally derived from [`0xnfrith/buzz-plugins`](https://github.com/0xnfrith/buzz-plugins) (`plugins/agent-stats`), licensed under Apache-2.0, with Agent Fleet additions and security/architecture hardening by Pagoda Technology Group.
+Originally derived from [`0xnfrith/buzz-plugins`](https://github.com/0xnfrith/buzz-plugins) (`plugins/agent-stats`), licensed under Apache-2.0, with Agent Fleet consolidation, model resolution, breakout views, and security/architecture hardening by Pagoda Technology Group.
 
 Documentation standard: googledev-style.

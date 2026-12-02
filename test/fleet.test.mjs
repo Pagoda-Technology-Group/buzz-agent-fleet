@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { agentStats, emptyState, foldItem } from "../plugin.js";
-import { DOWN_AFTER_MS, FLEET_KEEP_MS, FLEET_MAX_ROWS, CALLS_KEEP_MS, CALLS_KEEP_TURNS, activityStrip, agentMetrics, conversationTarget, createFleetDisk, createFleetStore, fleetRow, foldFleet, mediumLabel, parseRow, pruneCalls, pruneFleet, readDash, searchCalls, sortFleet, turnsPerHour } from "../plugin.js";
+import { DOWN_AFTER_MS, FLEET_KEEP_MS, FLEET_MAX_ROWS, CALLS_KEEP_MS, CALLS_KEEP_TURNS, activityStrip, agentMetrics, conversationTarget, createFleetDisk, createFleetStore, fleetRow, foldFleet, formatCallDuration, formatCompactNumber, formatHarness, formatTurnTime, mediumLabel, parseRow, pruneCalls, pruneFleet, readDash, recentCalls, resolveAgentModel, resolveAvatarUrl, searchCalls, sortFleet, turnsPerHour } from "../plugin.js";
 import { AGENT, NOON, OTHER, event, frame, started, toolCall, toolUpdate } from "./helpers.mjs";
 
 const MIN = 60_000;
@@ -441,4 +441,66 @@ test("nested overlapping turns do not create an inactivity gap", () => {
   assert.equal(agentMetrics(rows, AGENT, 0, 120 * MIN).longestGap, undefined);
   rows.set("d", { a: AGENT, s: 110 * MIN, e: 115 * MIN });
   assert.equal(agentMetrics(rows, AGENT, 0, 120 * MIN).longestGap, 10 * MIN);
+});
+
+test("resolveAgentModel prioritizes ACP, then latest turn telemetry, then resolved type model, then agent config", () => {
+  assert.equal(resolveAgentModel({ stats: { model: "acp-m" }, row: { model: "dash-m" }, resolved: "type-m", info: { config: { model: "cfg-m" } } }), "acp-m");
+  assert.equal(resolveAgentModel({ row: { model: "claude-opus-4-6" }, resolved: "type-m", info: { config: { model: "opus" } } }), "claude-opus-4-6");
+  assert.equal(resolveAgentModel({ resolved: "gemini-4-neon-high", info: { config: { model: "" } } }), "gemini-4-neon-high");
+  assert.equal(resolveAgentModel({ info: { config: { model: "spark-glm-nothink" } } }), "spark-glm-nothink");
+  assert.equal(resolveAgentModel({ info: { config: { model: "   " } } }), undefined);
+});
+
+test("fleetRow surfaces newest observed turn model and persisted lastError after restart", () => {
+  const rows = new Map([
+    [`${AGENT}:old`, { k: `${AGENT}:old`, a: AGENT, t: "old", s: NOW - 20 * MIN, e: NOW - 19 * MIN, r: "ok", mo: "old-model" }],
+    [`${AGENT}:err`, { k: `${AGENT}:err`, a: AGENT, t: "err", s: NOW - 5 * MIN, e: NOW - 4 * MIN, r: "fail", x: "stream_decode", err: "Network error: Stream decode error", mo: "claude-opus-4-6" }],
+  ]);
+  // Empty `live` simulates a fresh Buzz restart with only IndexedDB rows loaded.
+  const row = fleetRow(rows, {}, AGENT, { now: NOW });
+  assert.equal(row.model, "claude-opus-4-6");
+  assert.equal(row.state, "failed");
+  assert.equal(row.lastError.text, "Network error: Stream decode error");
+  assert.equal(row.lastError.errorClass, "stream_decode");
+  assert.equal(row.lastError.at, NOW - 4 * MIN);
+});
+
+test("formatHarness, formatCompactNumber, formatTurnTime, formatCallDuration, resolveAvatarUrl, and recentCalls", () => {
+  assert.equal(formatHarness("kvncrw.claude-subscription/claude-subscription"), "Claude");
+  assert.equal(formatHarness("buzz.goose/goose"), "Goose");
+  assert.equal(formatHarness("buzz.codex/codex"), "Codex");
+  assert.equal(formatHarness("acme.custom/my-harness"), "My harness");
+  assert.equal(formatHarness(undefined), "—");
+
+  assert.equal(formatCompactNumber(840), "840");
+  assert.equal(formatCompactNumber(1240), "1.2k");
+  assert.equal(formatCompactNumber(45200), "45k");
+  assert.equal(formatCompactNumber(1_450_000), "1.4M");
+  assert.equal(formatCompactNumber(undefined), "—");
+
+  // Same-day vs earlier-day turn time.
+  const sameDay = formatTurnTime(NOW - 5 * MIN, NOW);
+  const twoDaysAgo = formatTurnTime(NOW - 2 * 24 * 3600_000, NOW);
+  assert.ok(!sameDay.includes(","), `same-day timestamp should omit date: ${sameDay}`);
+  assert.ok(twoDaysAgo.length > sameDay.length, `older timestamp should include date: ${twoDaysAgo}`);
+
+  // Ended turn with an orphaned pending call must never tick forever.
+  const endedTurn = { s: NOW - 10 * MIN, e: NOW - 9 * MIN };
+  assert.equal(formatCallDuration({ s: NOW - 10 * MIN }, endedTurn, false, NOW), "—");
+  assert.equal(formatCallDuration({ s: NOW - 10 * MIN, e: NOW - 10 * MIN + 4000 }, endedTurn, false, NOW), "4s");
+  assert.equal(formatCallDuration({ s: NOW - 15_000 }, { s: NOW - 20_000 }, true, NOW), "15s");
+
+  // Avatar resolution uses session.media when present and rejects insecure/credentialed URLs.
+  assert.equal(resolveAvatarUrl("http://example.com/a.png"), undefined);
+  assert.equal(resolveAvatarUrl("https://u:p@example.com/a.png"), undefined);
+  assert.equal(resolveAvatarUrl("https://cdn.example/a.png"), "https://cdn.example/a.png");
+  assert.equal(resolveAvatarUrl("https://relay.example/media/x.png", { media: (u, sz) => `signed://${sz}/${u}` }), "signed://small/https://relay.example/media/x.png");
+  assert.equal(resolveAvatarUrl("https://relay.example/media/x.png", { media: () => undefined }), undefined);
+
+  // recentCalls returns newest calls across turns, capped to limit.
+  const rows = new Map([
+    [`${AGENT}:t1`, { k: `${AGENT}:t1`, a: AGENT, t: "t1", s: NOW - 10 * MIN, c: [{ id: "1", s: NOW - 10 * MIN }, { id: "2", s: NOW - 9 * MIN }] }],
+    [`${AGENT}:t2`, { k: `${AGENT}:t2`, a: AGENT, t: "t2", s: NOW - 5 * MIN, c: [{ id: "3", s: NOW - 4 * MIN }] }],
+  ]);
+  assert.deepEqual(recentCalls(rows, AGENT, 2).map((x) => x.call.id), ["3", "2"]);
 });
