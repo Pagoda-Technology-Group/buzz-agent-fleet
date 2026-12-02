@@ -2,6 +2,18 @@
 
 Monitor every Buzz agent you own from one workspace page and per-agent breakouts: live state, underlying model, 24-hour activity strips, turns-per-hour histogram, live tool calls, searchable call history, persisted failures, context window usage, and Today / 7-day operational metrics.
 
+## How the two repositories fit together
+
+Agent Fleet is split into two repositories with separate trust boundaries, runtimes, and licenses:
+
+| Repository | Role | Where it runs | License | Required? |
+| --- | --- | --- | --- | --- |
+| [`Pagoda-Technology-Group/buzz-agent-fleet`](https://github.com/Pagoda-Technology-Group/buzz-agent-fleet) (this repo) | Zero-permission Buzz Desktop UI plugin (`megatech.agent-stats`) | Every Buzz Desktop client you view from (macOS, Linux, Windows) | Apache-2.0 | Yes |
+| [`Pagoda-Technology-Group/buzz-seat-telemetry`](https://github.com/Pagoda-Technology-Group/buzz-seat-telemetry) | Rust telemetry bridge publishing enriched kind-24200 observer frames | Only the host running your local Claude Code, Codex, or Goose seats | MIT | Optional |
+
+- **Standalone (plugin only):** Works out of the box using Buzz's built-in live observer telemetry. You get live working/idle state, commands run, context window usage, ACP model updates, local agent config models, and today's turn counts.
+- **With `buzz-seat-telemetry` (recommended for multi-seat hosts):** Adds host labels, turn medium (`DM`, `#channel`, `Job`, `Solo chat`), optional 7-word turn summaries, 10-minute idle heartbeats (for accurate `Idle` vs. `Down` state), bridge-reported model IDs, token counts, retry/rate-limit metrics, and persisted failure traces.
+
 ## What is included
 
 - **Agent fleet** page (one consolidated primary workspace view):
@@ -38,22 +50,22 @@ Monitor every Buzz agent you own from one workspace page and per-agent breakouts
 
 *Agents, keys, hostnames, and metrics in all screenshots are synthetic.*
 
-## Enriched fleet telemetry
+## Setup guide
 
-Standard Buzz observer telemetry powers live activity, commands, context windows, and ACP model updates. Enriched host labels, turn mediums, summaries, heartbeats, bridge model labels, token counts, and retry metrics use additive `payload.dash` (v1) fields produced by a compatible telemetry bridge such as [`Pagoda-Technology-Group/buzz-seat-telemetry`](https://github.com/Pagoda-Technology-Group/buzz-seat-telemetry). Install the telemetry bridge separately; see [the field contract](NOTES.md#the-fleet-page).
+### Part 1: Install the Buzz plugin (every client)
 
-## Install in Buzz
-
-1. Open **Settings → Plugins → Manage plugins → Add**.
-2. Enter this repository URL under **Git or GitHub repository** and click **Find**:
+1. Open Buzz Desktop on the computer where you want to view the fleet dashboard.
+2. Go to **Settings → Plugins → Manage plugins → Add**.
+3. Under **Git or GitHub repository**, enter:
 
 ```text
-https://github.com/Pagoda-Technology-Group/buzz-agent-stats
+https://github.com/Pagoda-Technology-Group/buzz-agent-fleet
 ```
 
-3. Select **Agent Fleet** and install. The plugin requests no external process, no network origin, and no filesystem permission.
+4. Click **Find**, select **Agent Fleet**, and install. The plugin requests no external process, no network origin, and no filesystem permission.
+5. Open **Agent fleet** from the Buzz sidebar and confirm the status pill reads **Listening to your agents.**
 
-Alternatively, build a reproducible archive from a clean checkout and import the extracted `agent-stats` folder:
+Alternatively, build a reproducible archive from a clean checkout and import the extracted `agent-stats` folder via **Add from folder → Browse**:
 
 ```sh
 python3 package.py /path/outside/checkout/agent-stats.zip
@@ -62,7 +74,43 @@ python3 package.py /path/outside/checkout/agent-stats.zip
 `package.py` refuses dirty checkouts and existing output files, outputs the archive SHA-256, and includes `manifest.json`, `plugin.js`, `README.md`, `NOTES.md`, `icon.png`, `LICENSE`, `NOTICE`, synthetic `screenshots/`, and `SOURCE.txt`.
 
 > [!NOTE]
-> This plugin retains the upstream plugin ID (`megatech.agent-stats`) so existing installations upgrade in place. Buzz's plugin importer rejects installing an existing ID from a different source URL: back up or export device-local history before removing an older source and adding this repository.
+> This plugin retains the upstream plugin ID (`megatech.agent-stats`) so existing installations upgrade in place without losing local history. Buzz's plugin importer rejects installing an existing ID from a different source URL: back up or export device-local history before removing an older source and adding this repository.
+
+### Part 2 (optional): Add enriched telemetry from a seat host
+
+Run these steps on the machine hosting your local Claude Code, Codex, or Goose seats (skip this part on client-only laptops):
+
+1. Clone and build [`Pagoda-Technology-Group/buzz-seat-telemetry`](https://github.com/Pagoda-Technology-Group/buzz-seat-telemetry):
+
+```sh
+git clone https://github.com/Pagoda-Technology-Group/buzz-seat-telemetry.git
+cd buzz-seat-telemetry
+cargo test --all-targets
+cargo build --release
+```
+
+2. Verify transcript parsing without publishing anything:
+
+```sh
+target/release/buzz-seat-telemetry dry-run 60
+```
+
+3. Verify relay authentication for one seat:
+
+```sh
+target/release/buzz-seat-telemetry probe-connect <SEAT_NAME> 30
+```
+
+4. Install and start the systemd user service (Linux):
+
+```sh
+install -Dm755 target/release/buzz-seat-telemetry ~/.local/lib/buzz-seat-telemetry/buzz-seat-telemetry
+install -Dm644 systemd/buzz-seat-telemetry.service ~/.config/systemd/user/buzz-seat-telemetry.service
+systemctl --user daemon-reload
+systemctl --user enable --now buzz-seat-telemetry
+```
+
+5. Check logs (`journalctl --user -u buzz-seat-telemetry -f`) for `frame accepted` lines, then confirm host labels, mediums, heartbeats, and token counts appear in Buzz's **Agent fleet** view. See [`buzz-seat-telemetry` README](https://github.com/Pagoda-Technology-Group/buzz-seat-telemetry#configuration) for optional turn-summary and credential-helper environment variables, and [NOTES.md](NOTES.md#the-fleet-page) for the `payload.dash` v1 contract.
 
 ## Storage and privacy
 
