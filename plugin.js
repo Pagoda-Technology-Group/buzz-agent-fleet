@@ -1,11 +1,12 @@
-// Agent Stats & Agent Fleet plugin for Buzz (Apache License 2.0).
+// Agent Fleet plugin for Buzz (Apache License 2.0).
 // Original Agent Stats plugin: Copyright 0xnfrith/buzz-plugins contributors (https://github.com/0xnfrith/buzz-plugins).
-// Modified 2026 by Pagoda Technology Group: added Agent Fleet page, live turn detail, tool-call log,
+// Modified 2026 by Pagoda Technology Group: consolidated into a single Agent Fleet workspace page + profile Stats tab,
+// underlying model resolution, authenticated avatar loading with monogram fallback, unslopped agent breakouts,
 // defense-in-depth client-side secret redaction, per-agent indexing, and lifecycle/durability fixes.
 //
-// What each of your agents did today (turns, time working, commands run, last active, what it is doing now), added up from the
-// live telemetry Buzz already receives from the agents you own. It adds a "Stats" tab to an agent's profile, an Agent stats page,
-// and an Agent fleet page. No build step: this file is the plugin. Nothing is published and nothing leaves the computer.
+// Fleet dashboard and per-agent breakouts from live Buzz observer telemetry and optional bridge fields (`payload.dash`).
+// Adds a single "Agent fleet" primary page plus a "Stats" tab on each agent's profile panel. No build step: this file is
+// the plugin. Nothing is published and nothing leaves the computer.
 //
 // Where the numbers come from. A plugin that injects `relay` gets the session, and the session's `agentActivity` holds the owner's agent
 // telemetry, already decrypted by the host (the plugin never sees a key). Taking its lease (`activate`) is what makes the host listen.
@@ -796,6 +797,104 @@ export function searchCalls(rows, agent, query, labels = new Map(), agentRows) {
   return found.sort((a, b) => b.call.s - a.call.s);
 }
 
+/** Newest `limit` retained tool calls for one agent, newest first, each paired with its turn. */
+export function recentCalls(rows, agent, limit = 25, agentRows) {
+  const cap = Math.max(0, Math.floor(limit));
+  if (!cap) return [];
+  const source = agentRows ?? rows.values();
+  const found = [];
+  for (const row of source) {
+    if (row.a !== agent || !row.c) continue;
+    for (const call of row.c) found.push({ call, turn: row });
+  }
+  return found.sort((a, b) => b.call.s - a.call.s).slice(0, cap);
+}
+
+/**
+ * Resolves the underlying model label for an agent from all available sources:
+ * 1. Live ACP session config (`stats.model`)
+ * 2. Latest observed turn telemetry (`row.model` from `payload.dash.model`)
+ * 3. Async resolved agent-type model (`resolved`, e.g. from `type.models(agent).current`)
+ * 4. Configured model on the agent record (`info.config.model`)
+ */
+export function resolveAgentModel({ info, row, stats, resolved } = {}) {
+  const pick = (v) => (typeof v === "string" && v.trim() ? v.trim().slice(0, 80) : undefined);
+  return pick(stats?.model) ?? pick(row?.model) ?? pick(resolved) ?? pick(object(info?.config)?.model);
+}
+
+const HARNESS_LABELS = {
+  "kvncrw.claude-subscription/claude-subscription": "Claude",
+  "buzz.claude-code/claude-code": "Claude Code",
+  "buzz.codex/codex": "Codex",
+  "buzz.goose/goose": "Goose",
+  "buzz.pi/pi": "Pi",
+};
+
+/** Clean display name for an agent's harness type key (e.g. `buzz.goose/goose` -> `Goose`). */
+export function formatHarness(type) {
+  if (typeof type !== "string" || !type.trim()) return "—";
+  const key = type.trim();
+  if (HARNESS_LABELS[key]) return HARNESS_LABELS[key];
+  const tail = key.includes("/") ? key.split("/").at(-1) : key;
+  return tail ? tail.replace(/[-_]+/g, " ").replace(/^\w/, (c) => c.toUpperCase()) : key;
+}
+
+/** Compact number formatting for KPI badges (`12.4k`, `1.2M`, `840`). */
+export function formatCompactNumber(n) {
+  if (typeof n !== "number" || !Number.isFinite(n)) return "—";
+  const abs = Math.abs(n);
+  if (abs >= 1_000_000) return `${(n / 1_000_000).toFixed(abs >= 10_000_000 ? 0 : 1)}M`;
+  if (abs >= 10_000) return `${(n / 1_000).toFixed(0)}k`;
+  if (abs >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+/** Turn timestamp: time-only if same local day as `now`, otherwise short month/day + time. */
+export function formatTurnTime(ms, now = Date.now()) {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return "—";
+  const date = new Date(ms);
+  if (dayKey(ms) === dayKey(now)) return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return date.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+/**
+ * Duration of a tool call. Ended calls use `e - s`; live calls on a running turn count up to `now`;
+ * uncompleted calls on an already-ended turn show `"—"` instead of ticking forever.
+ */
+export function formatCallDuration(call, turn, live, now = Date.now()) {
+  if (!call || finite(call.s) === undefined) return "—";
+  if (call.e !== undefined) return formatDuration(Math.max(0, call.e - call.s));
+  if (live && turn?.e === undefined) return formatDuration(Math.max(0, now - call.s));
+  return "—";
+}
+
+/** Validates an avatar URL (https only, no credentials) and resolves it through Buzz's authenticated session media helper when present. */
+export function safeAvatarUrl(raw) {
+  if (typeof raw !== "string" || !raw) return undefined;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) return undefined;
+    return parsed.href;
+  } catch {
+    return undefined;
+  }
+}
+
+export function resolveAvatarUrl(raw, session) {
+  const safe = safeAvatarUrl(raw);
+  if (!safe) return undefined;
+  if (typeof session?.media === "function") {
+    try {
+      const resolved = session.media(safe, "small");
+      if (typeof resolved === "string" && resolved) return resolved;
+    } catch {
+      // Fall back to initials if host media resolution fails.
+    }
+    return undefined;
+  }
+  return safe;
+}
+
 /** Merged busy time of spans `[start, end]`, so overlapping turns count once. */
 function mergedMs(spans) {
   let total = 0;
@@ -845,6 +944,7 @@ export function fleetRow(rows, live, agent, { now = Date.now(), working = new Se
   const today = dayKey(now);
   const todays = [];
   let hostSeen = live[agent]?.host;
+  let modelSeen;
   for (const row of mine) {
     const activityAt = row.e ?? row.l ?? row.s;
     if (activityAt > last) last = activityAt;
@@ -855,25 +955,47 @@ export function fleetRow(rows, live, agent, { now = Date.now(), working = new Se
       const hostAt = row.e ?? row.l ?? row.s;
       if (!hostSeen || hostAt > hostSeen.at) hostSeen = { host: row.h, at: hostAt };
     }
+    if (row.mo) {
+      const modelAt = row.e ?? row.l ?? row.s;
+      if (!modelSeen || modelAt > modelSeen.at) modelSeen = { model: row.mo, at: modelAt };
+    }
   }
   open.sort((a, b) => b.s - a.s);
   ended.sort((a, b) => b.e - a.e);
   const latest = ended[0];
   const current = open[0];
+  const latestFailed = ended.find((row) => row.r === "fail");
   const seen = Math.max(last, live[agent]?.beat ?? 0);
   // Working, then down (a dead agent is down however its last turn ended), then failed, then idle. A heartbeat after a down spell
   // brings back "failed" if the last turn failed: only a new turn end changes the last result.
   const state = current ? "working" : !seen || now - seen > DOWN_AFTER_MS ? "down" : latest?.r === "fail" ? "failed" : "idle";
+  const persistedError = latestFailed
+    ? {
+        text: latestFailed.err || (latestFailed.x ? latestFailed.x.replace(/_/g, " ") : "failed"),
+        at: latestFailed.e,
+        turnId: latestFailed.t,
+        errorClass: latestFailed.x,
+        turn: latestFailed,
+      }
+    : undefined;
   return {
     agent,
     state,
     since: current ? current.s : undefined,
-    medium: (current ?? latest)?.m,
-    channel: (current ?? latest)?.ch,
+    medium: current?.m ?? latest?.m,
+    channel: current?.m ? current.ch : latest?.ch,
     host: hostSeen?.host,
+    model: modelSeen?.model,
     result: latest?.r,
     resultAt: latest?.e,
     errorClass: latest?.r === "fail" ? latest.x : undefined,
+    lastError: live[agent]?.error
+      ? {
+          ...live[agent].error,
+          errorClass: latestFailed?.t === live[agent].error.turnId ? latestFailed.x : latest?.r === "fail" ? latest.x : undefined,
+          turn: latestFailed?.t === live[agent].error.turnId ? latestFailed : undefined,
+        }
+      : persistedError,
     summary: latest?.sum,
     last: last || undefined,
     turns: todays.length,
@@ -1241,6 +1363,7 @@ export function createFleetStore({ disk, now = () => Date.now() } = {}) {
     metrics: (agent, since, at = now()) => agentMetrics(rows, agent, since, at, agentList(agent)),
     rowsMap: () => rows,
     calls: (agent, turnId) => rows.get(`${agent}:${turnId}`)?.c ?? [],
+    recentCalls: (agent, limit = 25) => recentCalls(rows, agent, limit, agentList(agent)),
     searchCalls: (agent, query) => searchCalls(rows, agent, query, TOOL_LABELS, agentList(agent)),
     lastError: (agent) => live[agent]?.error,
     isWorking: (key) => working.has(key),
@@ -1261,71 +1384,124 @@ export function createFleetStore({ disk, now = () => Date.now() } = {}) {
 // The look. Colours and type come from the host's tokens, each with a fallback; every class is the plugin's own.
 
 export const CSS = `
-.megatech-agent-stats{box-sizing:border-box;display:flex;flex-direction:column;gap:16px;min-width:0;padding:16px;color:var(--text-standard,inherit)}
-.megatech-agent-stats--page{height:100%;min-height:0;overflow:auto;padding:24px 28px 32px}
-.megatech-agent-stats__head{display:flex;flex-direction:column;gap:4px}
-.megatech-agent-stats__title{margin:0;font-size:1.25rem;font-weight:600}
+.megatech-agent-stats,.megatech-agent-stats *{box-sizing:border-box}
+.megatech-agent-stats{display:flex;flex-direction:column;gap:16px;min-width:0;padding:16px;color:var(--text-standard,inherit)}
+.megatech-agent-stats--page{height:100%;min-height:0;overflow:auto;padding:24px 28px 36px;max-width:1360px}
+.megatech-agent-stats__head{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:8px 16px}
+.megatech-agent-stats__headmain{display:flex;flex-direction:column;gap:4px;min-width:0}
+.megatech-agent-stats__title{margin:0;font-size:1.25rem;font-weight:600;letter-spacing:-.01em}
 .megatech-agent-stats__note,.megatech-agent-stats__status,.megatech-agent-stats__empty{margin:0;font-size:.8125rem;line-height:1.45;color:var(--text-subtle,var(--text-metadata,inherit))}
-.megatech-agent-stats__status[data-state="interrupted"],.megatech-agent-stats__status[data-state="unavailable"],.megatech-agent-stats__status[data-state="missing"]{color:var(--text-standard,inherit);border-left:3px solid var(--accent-9,currentColor);padding-left:10px}
-.megatech-agent-stats__list{display:flex;flex-direction:column;gap:12px;margin:0;padding:0;list-style:none}
-.megatech-agent-stats__card{display:flex;flex-direction:column;gap:12px;padding:14px 16px;border:1px solid var(--border-standard,color-mix(in srgb,currentColor 18%,transparent));border-radius:10px;background:var(--surface-panel,transparent)}
-.megatech-agent-stats__who{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 12px}
-.megatech-agent-stats__name{margin:0;font-size:1rem;font-weight:600;overflow-wrap:anywhere}
-.megatech-agent-stats__badge{font-size:.75rem;font-weight:500;color:var(--text-subtle,inherit)}
-.megatech-agent-stats__badge[data-working="true"]{color:var(--text-standard,inherit)}
-.megatech-agent-stats__badge[data-working="true"]::before{content:"";display:inline-block;width:8px;height:8px;margin-right:6px;border-radius:50%;background:var(--accent-9,currentColor)}
-.megatech-agent-stats__grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px 16px;margin:0}
-.megatech-agent-stats__item{display:flex;flex-direction:column;gap:2px;min-width:0;margin:0}
+.megatech-agent-stats__status{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;border:1px solid var(--border-standard,color-mix(in srgb,currentColor 18%,transparent));font-size:.75rem;font-weight:500;width:fit-content}
+.megatech-agent-stats__status[data-state="listening"]::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--green-9,#16a34a)}
+.megatech-agent-stats__status[data-state="connecting"]::before,.megatech-agent-stats__status[data-state="disabled"]::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--amber-9,#d97706)}
+.megatech-agent-stats__status[data-state="interrupted"],.megatech-agent-stats__status[data-state="unavailable"],.megatech-agent-stats__status[data-state="missing"]{color:var(--text-standard,inherit);border-radius:8px;border-left:3px solid var(--accent-9,currentColor);padding:8px 12px;width:auto}
+.megatech-agent-stats__grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin:0}
+.megatech-agent-stats__item{display:flex;flex-direction:column;gap:3px;min-width:0;margin:0;padding:10px 12px;border:1px solid var(--border-subtle,color-mix(in srgb,currentColor 12%,transparent));border-radius:8px;background:var(--surface-panel,color-mix(in srgb,currentColor 3%,transparent))}
 .megatech-agent-stats__task{margin:0}
 .megatech-agent-stats__label{font-size:.75rem;color:var(--text-subtle,var(--text-metadata,inherit))}
-.megatech-agent-stats__value{margin:0;font-size:1.125rem;font-weight:600;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.megatech-agent-stats__value{margin:0;font-size:1.0625rem;font-weight:600;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .megatech-agent-stats__value--text{font-size:.875rem;font-weight:500}
-@media (prefers-reduced-motion:no-preference){.megatech-agent-stats__badge[data-working="true"]::before{animation:megatech-agent-stats-pulse 1.6s ease-in-out infinite}}
+.megatech-agent-stats__sub{font-size:.75rem;color:var(--text-subtle,var(--text-metadata,inherit));font-variant-numeric:tabular-nums}
+@media (prefers-reduced-motion:no-preference){.megatech-fleet__state[data-state="working"]::before{animation:megatech-agent-stats-pulse 1.6s ease-in-out infinite}}
 @keyframes megatech-agent-stats-pulse{50%{opacity:.35}}
+.megatech-fleet__card{display:flex;flex-direction:column;gap:12px;padding:14px 16px;border:1px solid var(--border-standard,color-mix(in srgb,currentColor 16%,transparent));border-radius:10px;background:var(--surface-panel,color-mix(in srgb,currentColor 2.5%,transparent));min-width:0}
+.megatech-fleet__charthead{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 12px}
+.megatech-fleet__charttitle{font-size:.8125rem;font-weight:600;display:inline-flex;align-items:center;gap:8px}
 .megatech-fleet__chart{margin:0;display:flex;flex-direction:column;gap:6px}
-.megatech-fleet__legend{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:.75rem;color:var(--text-subtle,inherit)}
-.megatech-fleet__key{display:inline-flex;align-items:center;gap:4px}.megatech-fleet__key i{display:inline-block;width:10px;height:10px;border-radius:2px}
-.megatech-fleet__chips{display:flex;flex-wrap:wrap;gap:6px}
-.megatech-fleet__chip{font:inherit;font-size:.75rem;padding:3px 10px;border-radius:999px;border:1px solid var(--border-standard,color-mix(in srgb,currentColor 25%,transparent));background:transparent;color:inherit;cursor:pointer}
+.megatech-fleet__chartbody{display:flex;align-items:stretch;gap:6px}
+.megatech-fleet__yaxis{display:flex;flex-direction:column;justify-content:space-between;font-size:.6875rem;color:var(--text-subtle,var(--text-metadata,inherit));font-variant-numeric:tabular-nums;text-align:right;min-width:2em;padding:2px 0}
+.megatech-fleet__xaxis{display:flex;justify-content:space-between;font-size:.6875rem;color:var(--text-subtle,var(--text-metadata,inherit));padding-left:2.4em;font-variant-numeric:tabular-nums}
+.megatech-fleet__legend{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:.75rem;color:var(--text-subtle,var(--text-metadata,inherit))}
+.megatech-fleet__key{display:inline-flex;align-items:center;gap:5px}.megatech-fleet__key i{display:inline-block;width:9px;height:9px;border-radius:2px}
+.megatech-fleet__toolbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px}
+.megatech-fleet__chips{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.megatech-fleet__sep{width:1px;height:16px;background:var(--border-standard,color-mix(in srgb,currentColor 20%,transparent));margin:0 2px}
+.megatech-fleet__chip{font:inherit;font-size:.75rem;padding:4px 10px;border-radius:999px;border:1px solid var(--border-standard,color-mix(in srgb,currentColor 22%,transparent));background:transparent;color:inherit;cursor:pointer;line-height:1.25}
+.megatech-fleet__chip:hover{border-color:var(--accent-9,currentColor)}
 .megatech-fleet__chip[aria-pressed="true"]{background:var(--accent-9,currentColor);color:var(--accent-contrast,#fff);border-color:transparent}
+.megatech-fleet__tablewrap{width:100%;overflow-x:auto;border:1px solid var(--border-standard,color-mix(in srgb,currentColor 16%,transparent));border-radius:10px;background:var(--surface-panel,transparent)}
 .megatech-fleet__table{width:100%;border-collapse:collapse;font-size:.8125rem}
-.megatech-fleet__table th{text-align:left;font-weight:500;font-size:.75rem;color:var(--text-subtle,inherit);padding:6px 8px;border-bottom:1px solid var(--border-standard,color-mix(in srgb,currentColor 18%,transparent))}
-.megatech-fleet__table td{padding:8px;vertical-align:top;border-bottom:1px solid var(--border-subtle,color-mix(in srgb,currentColor 10%,transparent))}
-.megatech-fleet__who{display:flex;align-items:center;gap:8px}
+.megatech-fleet__table th{text-align:left;font-weight:500;font-size:.75rem;color:var(--text-subtle,var(--text-metadata,inherit));padding:9px 10px;border-bottom:1px solid var(--border-standard,color-mix(in srgb,currentColor 16%,transparent));white-space:nowrap}
+.megatech-fleet__table td{padding:10px;vertical-align:top;border-bottom:1px solid var(--border-subtle,color-mix(in srgb,currentColor 10%,transparent))}
+.megatech-fleet__table tbody tr:last-child td{border-bottom:0}
+.megatech-fleet__table tbody tr[data-agent]:hover{background:color-mix(in srgb,currentColor 4%,transparent)}
+.megatech-fleet__who{display:flex;align-items:center;gap:10px;min-width:0}
+.megatech-fleet__ident{display:flex;flex-direction:column;gap:2px;min-width:0}
+.megatech-fleet__nameline{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0}
+.megatech-fleet__namebtn{font:inherit;font-weight:600;background:none;border:0;padding:0;color:inherit;cursor:pointer;text-align:left}
+.megatech-fleet__namebtn:hover{text-decoration:underline}
 .megatech-fleet__name{font-weight:600}
-.megatech-fleet__avatar{width:24px;height:24px;border-radius:50%;flex:none;object-fit:cover}
-.megatech-fleet__avatar--blank{display:inline-flex;align-items:center;justify-content:center;font-size:.75rem;font-weight:600;background:color-mix(in srgb,currentColor 12%,transparent)}
-.megatech-fleet__muted{color:var(--text-subtle,var(--text-metadata,inherit));font-size:.75rem}
-.megatech-fleet__state{font-weight:500;white-space:nowrap}
-.megatech-fleet__state[data-state="failed"],.megatech-fleet__result[data-result="fail"],[data-result="fail"]>span[data-result="fail"],span[data-status="failed"]{color:var(--danger-11,#dc2626);font-weight:600}
-.megatech-fleet__state[data-state="working"]::before{content:"";display:inline-block;width:8px;height:8px;margin-right:6px;border-radius:50%;background:var(--accent-9,currentColor)}
-.megatech-fleet__state[data-state="down"],.megatech-fleet__state[data-state="idle"]{color:var(--text-subtle,inherit)}
-.megatech-fleet__summary{max-width:22em}
+.megatech-fleet__model{display:inline-flex;align-items:center;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:.7rem;line-height:1.25;padding:2px 6px;border-radius:5px;border:1px solid var(--border-standard,color-mix(in srgb,currentColor 18%,transparent));background:color-mix(in srgb,currentColor 5%,transparent);color:var(--text-standard,inherit);max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.megatech-fleet__pill{display:inline-flex;align-items:center;font-size:.72rem;line-height:1.25;padding:2px 7px;border-radius:999px;border:1px solid var(--border-subtle,color-mix(in srgb,currentColor 16%,transparent));color:var(--text-subtle,var(--text-metadata,inherit));white-space:nowrap}
+.megatech-fleet__avatar{width:28px;height:28px;border-radius:50%;flex:none;object-fit:cover}
+.megatech-fleet__avatar--lg{width:38px;height:38px;font-size:.95rem}
+.megatech-fleet__avatar--blank{display:inline-flex;align-items:center;justify-content:center;font-size:.75rem;font-weight:600;background:color-mix(in srgb,var(--accent-9,currentColor) 16%,transparent);color:var(--text-standard,inherit);border:1px solid color-mix(in srgb,var(--accent-9,currentColor) 28%,transparent)}
+.megatech-fleet__muted{color:var(--text-subtle,var(--text-metadata,inherit));font-size:.75rem;line-height:1.35}
+.megatech-fleet__statecol{display:flex;flex-direction:column;gap:3px;min-width:0}
+.megatech-fleet__state{display:inline-flex;align-items:center;width:fit-content;font-size:.75rem;font-weight:600;padding:2px 8px;border-radius:999px;white-space:nowrap;border:1px solid transparent}
+.megatech-fleet__state[data-state="working"]{color:var(--text-standard,inherit);background:color-mix(in srgb,var(--accent-9,currentColor) 14%,transparent);border-color:color-mix(in srgb,var(--accent-9,currentColor) 32%,transparent)}
+.megatech-fleet__state[data-state="working"]::before{content:"";display:inline-block;width:7px;height:7px;margin-right:6px;border-radius:50%;background:var(--accent-9,currentColor)}
+.megatech-fleet__state[data-state="failed"]{color:var(--danger-11,#dc2626);background:color-mix(in srgb,var(--danger-9,#dc2626) 12%,transparent);border-color:color-mix(in srgb,var(--danger-9,#dc2626) 30%,transparent)}
+.megatech-fleet__state[data-state="idle"]{color:var(--text-subtle,var(--text-metadata,inherit));background:color-mix(in srgb,currentColor 6%,transparent)}
+.megatech-fleet__state[data-state="down"]{color:var(--text-subtle,var(--text-metadata,inherit));border-color:var(--border-standard,color-mix(in srgb,currentColor 22%,transparent))}
+.megatech-fleet__doing{font-size:.75rem;color:var(--text-standard,inherit);max-width:18em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.megatech-fleet__result[data-result="fail"],[data-result="fail"]>span[data-result="fail"],span[data-status="failed"]{color:var(--danger-11,#dc2626);font-weight:600}
+.megatech-fleet__summary{max-width:22em;overflow-wrap:anywhere}
 .megatech-fleet__today{white-space:nowrap;font-variant-numeric:tabular-nums}
-.megatech-fleet__link{font:inherit;font-size:.8125rem;background:none;border:0;padding:0;color:var(--accent-11,var(--accent-9,inherit));cursor:pointer;text-decoration:underline}
-.megatech-fleet__strip{display:grid;grid-template-columns:repeat(96,minmax(0,1fr));gap:1px;margin-top:6px;height:10px;min-width:192px}
+.megatech-fleet__todaymain{font-weight:500}
+.megatech-fleet__btn{font:inherit;font-size:.75rem;font-weight:500;padding:4px 10px;border-radius:6px;border:1px solid var(--border-standard,color-mix(in srgb,currentColor 22%,transparent));background:transparent;color:inherit;cursor:pointer;white-space:nowrap}
+.megatech-fleet__btn:hover{border-color:var(--accent-9,currentColor)}
+.megatech-fleet__link{font:inherit;font-size:.8125rem;background:none;border:0;padding:0;color:var(--accent-11,var(--accent-9,inherit));cursor:pointer;text-decoration:underline;text-underline-offset:2px}
+.megatech-fleet__strip{display:grid;grid-template-columns:repeat(96,minmax(0,1fr));gap:1px;margin-top:6px;height:10px;min-width:160px}
+.megatech-fleet__strip--lg{height:14px;margin-top:0;min-width:0}
+.megatech-fleet__stripaxis{display:flex;justify-content:space-between;font-size:.6875rem;color:var(--text-subtle,var(--text-metadata,inherit));margin-top:4px}
 .megatech-fleet__cell{background:color-mix(in srgb,currentColor 8%,transparent);border-radius:1px}
 .megatech-fleet__cell[data-busy="true"]{background:var(--accent-9,currentColor)}
 .megatech-fleet__cell[data-failed="true"]{box-shadow:inset 0 -3px 0 var(--danger-9,#dc2626)}
 .megatech-fleet__strip[data-down="true"] .megatech-fleet__cell{background:color-mix(in srgb,currentColor 18%,transparent)}
-.megatech-fleet__detail{display:flex;flex-direction:column;gap:14px}
-.megatech-fleet__h2{margin:8px 0 0;font-size:.9375rem;font-weight:600}
-.megatech-fleet__error h2{margin:0 0 4px;font-size:.8125rem;font-weight:600;color:var(--danger-11,#dc2626)}
-.megatech-fleet__error pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:.75rem;max-height:16em;overflow:auto}
-.megatech-fleet__turns,.megatech-fleet__calls{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:2px}
-.megatech-fleet__turnhead{font-size:.8125rem;width:100%;display:grid;grid-template-columns:4em 9em 9em 9em 1fr 5em;gap:8px;align-items:baseline;padding:4px 0;border-bottom:1px solid var(--border-subtle,color-mix(in srgb,currentColor 10%,transparent))}
-.megatech-fleet__turntime{font:inherit;text-align:left;background:none;border:0;padding:0;color:inherit;cursor:pointer;text-decoration:underline dotted}
-.megatech-fleet__search{display:flex;flex-direction:column;gap:6px}
-.megatech-fleet__searchbox{font:inherit;font-size:.8125rem;max-width:32em;padding:5px 8px;border-radius:6px;border:1px solid var(--border-standard,color-mix(in srgb,currentColor 25%,transparent));background:transparent;color:inherit}
-.megatech-fleet__hits li{grid-template-columns:9em 12em 1fr 6em 3em}
-.megatech-fleet__turnbody{padding:6px 0 10px 4.5em;display:flex;flex-direction:column;gap:6px}
-.megatech-fleet__calls li{display:grid;grid-template-columns:12em 1fr 6em 3em;gap:8px;font-size:.8125rem}
-.megatech-fleet__callname{font-weight:500;overflow-wrap:anywhere}
-.megatech-fleet__facts{display:grid;grid-template-columns:repeat(auto-fill,minmax(11em,1fr));gap:6px 14px;margin:0;font-size:.8125rem}
-.megatech-fleet__facts dt{font-size:.75rem;color:var(--text-subtle,var(--text-metadata,inherit))}
-.megatech-fleet__facts dd{margin:0;overflow-wrap:anywhere}
-.megatech-fleet__turnerror{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:.75rem;max-height:12em;overflow:auto;color:var(--danger-11,#dc2626)}
-.megatech-fleet__metrics{max-width:36em}.megatech-fleet__metrics th[scope="row"]{font-weight:400;color:var(--text-subtle,inherit)}
+.megatech-fleet__detail{display:flex;flex-direction:column;gap:14px;min-width:0}
+.megatech-fleet__detailtop{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px}
+.megatech-fleet__meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.megatech-fleet__banner{display:flex;flex-direction:column;gap:8px;padding:12px 14px;border-radius:10px;border:1px solid var(--border-standard,color-mix(in srgb,currentColor 18%,transparent));background:var(--surface-panel,transparent)}
+.megatech-fleet__banner--live{border-left:3px solid var(--accent-9,currentColor)}
+.megatech-fleet__banner--error{border-left:3px solid var(--danger-9,#dc2626);background:color-mix(in srgb,var(--danger-9,#dc2626) 5%,transparent)}
+.megatech-fleet__bannerhead{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 12px}
+.megatech-fleet__h2{margin:0;font-size:.9375rem;font-weight:600}
+.megatech-fleet__banner--error .megatech-fleet__h2{color:var(--danger-11,#dc2626)}
+.megatech-fleet__banner pre{margin:0;padding:8px 10px;border-radius:6px;background:color-mix(in srgb,currentColor 6%,transparent);white-space:pre-wrap;overflow-wrap:anywhere;font-size:.75rem;line-height:1.45;max-height:14em;overflow:auto}
+.megatech-fleet__tabs{display:flex;flex-wrap:wrap;gap:6px;border-bottom:1px solid var(--border-standard,color-mix(in srgb,currentColor 16%,transparent));padding-bottom:8px}
+.megatech-fleet__tab{font:inherit;font-size:.8125rem;font-weight:500;padding:5px 11px;border-radius:7px;border:1px solid transparent;background:transparent;color:var(--text-subtle,var(--text-metadata,inherit));cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+.megatech-fleet__tab:hover{color:var(--text-standard,inherit);background:color-mix(in srgb,currentColor 5%,transparent)}
+.megatech-fleet__tab[aria-selected="true"]{color:var(--text-standard,inherit);background:color-mix(in srgb,currentColor 8%,transparent);border-color:var(--border-standard,color-mix(in srgb,currentColor 20%,transparent))}
+.megatech-fleet__tabcount{font-size:.7rem;padding:1px 6px;border-radius:999px;background:color-mix(in srgb,currentColor 10%,transparent);font-variant-numeric:tabular-nums}
+.megatech-fleet__tabcount--fail{color:var(--danger-11,#dc2626);background:color-mix(in srgb,var(--danger-9,#dc2626) 14%,transparent)}
+.megatech-fleet__turns,.megatech-fleet__calls{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:0}
+.megatech-fleet__turn{border-bottom:1px solid var(--border-subtle,color-mix(in srgb,currentColor 10%,transparent))}
+.megatech-fleet__turn:last-child{border-bottom:0}
+.megatech-fleet__turnhead{font-size:.8125rem;width:100%;display:grid;grid-template-columns:minmax(9.5em,auto) minmax(6em,11em) minmax(6.5em,8.5em) minmax(7em,11em) minmax(0,1fr) auto;gap:10px;align-items:center;padding:8px 4px}
+.megatech-fleet__turnhead>*{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.megatech-fleet__turntime{font:inherit;font-weight:500;text-align:left;background:none;border:0;padding:0;color:inherit;cursor:pointer;text-decoration:underline dotted;text-underline-offset:2px;font-variant-numeric:tabular-nums}
+.megatech-fleet__search{display:flex;flex-direction:column;gap:10px}
+.megatech-fleet__searchbox{font:inherit;font-size:.8125rem;width:100%;max-width:34em;padding:7px 10px;border-radius:7px;border:1px solid var(--border-standard,color-mix(in srgb,currentColor 24%,transparent));background:transparent;color:inherit;box-sizing:border-box}
+.megatech-fleet__turnbody{margin:0 0 10px;padding:10px 12px;border-radius:8px;border:1px solid var(--border-subtle,color-mix(in srgb,currentColor 12%,transparent));background:color-mix(in srgb,currentColor 3%,transparent);display:flex;flex-direction:column;gap:10px}
+.megatech-fleet__turnactions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.megatech-fleet__calls li{display:grid;grid-template-columns:minmax(8em,12em) minmax(0,1fr) minmax(3.5em,5.5em) minmax(2.5em,3.5em);gap:8px;align-items:baseline;font-size:.8125rem;padding:5px 2px;border-bottom:1px solid var(--border-subtle,color-mix(in srgb,currentColor 8%,transparent))}
+.megatech-fleet__calls li:last-child{border-bottom:0}
+.megatech-fleet__calls li>*{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.megatech-fleet__hits li{grid-template-columns:minmax(8.5em,auto) minmax(7em,11em) minmax(0,1fr) minmax(3.5em,5.5em) minmax(2.5em,3.5em)}
+.megatech-fleet__callname{font-weight:500}
+.megatech-fleet__facts{display:grid;grid-template-columns:repeat(auto-fill,minmax(10.5em,1fr));gap:8px 14px;margin:0;font-size:.8125rem}
+.megatech-fleet__facts dt{font-size:.72rem;color:var(--text-subtle,var(--text-metadata,inherit))}
+.megatech-fleet__facts dd{margin:2px 0 0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.megatech-fleet__turnerror{margin:0;padding:8px 10px;border-radius:6px;background:color-mix(in srgb,var(--danger-9,#dc2626) 8%,transparent);white-space:pre-wrap;overflow-wrap:anywhere;font-size:.75rem;line-height:1.45;max-height:12em;overflow:auto;color:var(--danger-11,#dc2626)}
+.megatech-fleet__metrics{max-width:42em}.megatech-fleet__metrics th[scope="row"]{font-weight:400;color:var(--text-subtle,var(--text-metadata,inherit))}
+@media (max-width:720px){
+  .megatech-agent-stats--page{padding:16px}
+  .megatech-fleet__turnhead{grid-template-columns:minmax(6em,auto) minmax(0,1fr) auto;gap:4px 8px}
+  .megatech-fleet__turnhead .megatech-fleet__turnmed,.megatech-fleet__turnhead .megatech-fleet__turndur,.megatech-fleet__turnhead .megatech-fleet__summary{display:none}
+  .megatech-fleet__calls li,.megatech-fleet__hits li{grid-template-columns:minmax(0,1fr) auto auto}
+  .megatech-fleet__calls li .megatech-fleet__muted{display:none}
+}
 `;
 
 const STATUS_TEXT = {
@@ -1337,7 +1513,7 @@ const STATUS_TEXT = {
   missing: "This version of Buzz does not share agent telemetry with plugins, so there is nothing to show.",
 };
 const NOTE = "Counted while Buzz is open, from today's activity of your own agents. Kept on this computer, never sent anywhere.";
-const FLEET_NOTE = "Every agent, from the telemetry seen while Buzz is open. Turns are kept on this computer for two weeks and their tool calls for two days (at least each agent's last 50 turns), never sent anywhere.";
+const FLEET_NOTE = "Live state, underlying models, and 14-day turn history for your agents. Stored locally on this computer, never sent anywhere.";
 
 export function apply(ctx) {
   const React = ctx.react;
@@ -1411,24 +1587,70 @@ export function apply(ctx) {
     }, [fast]);
     return now;
   };
-  const useNames = () => {
+  const useFleet = () => React.useSyncExternalStore(fleet.subscribe, fleet.snapshot);
+  const useAgentInfo = () => {
     const snap = React.useSyncExternalStore(ctx.agents.subscribe, ctx.agents.snapshot);
-    return React.useMemo(() => new Map([...(snap?.running ?? []), ...(snap?.agents ?? [])].map((agent) => [agent.pubkey, agent.name])), [snap]);
+    return React.useMemo(() => new Map([...(snap?.running ?? []), ...(snap?.agents ?? [])].map((agent) => [agent.pubkey, agent])), [snap]);
+  };
+  const useAgentModels = (info) => {
+    const [resolved, setResolved] = React.useState(() => new Map());
+    const lastSig = React.useRef("");
+    const sig = [...info.values()]
+      .filter((agent) => agent?.place === "here" && typeof agent.type === "string")
+      .map((agent) => {
+        const cfg = object(agent.config);
+        return `${agent.pubkey}|${agent.type}|${cfg?.provider ?? ""}|${cfg?.model ?? ""}`;
+      })
+      .sort()
+      .join("\n");
+    React.useEffect(() => {
+      if (!sig || sig === lastSig.current || typeof ctx.agents.types !== "function") return;
+      lastSig.current = sig;
+      let alive = true;
+      const types = ctx.agents.types() ?? [];
+      const byKey = new Map(types.map((t) => [t.key, t]));
+      const tasks = [...info.values()]
+        .filter((agent) => agent?.place === "here" && typeof agent.type === "string")
+        .map(async (agent) => {
+          const type = byKey.get(agent.type);
+          if (typeof type?.models !== "function") return undefined;
+          try {
+            const found = await type.models(agent);
+            const current = typeof found?.current === "string" && found.current.trim() ? found.current.trim() : undefined;
+            if (!current) return undefined;
+            const match = Array.isArray(found?.models) ? found.models.find((m) => m?.id === current) : undefined;
+            const label = typeof match?.label === "string" && match.label.trim() ? match.label.trim() : current;
+            return [agent.pubkey, label.slice(0, 80)];
+          } catch {
+            return undefined;
+          }
+        });
+      void Promise.all(tasks).then((pairs) => {
+        if (!alive) return;
+        const next = new Map();
+        for (const pair of pairs) if (pair) next.set(pair[0], pair[1]);
+        if (next.size) setResolved(next);
+      });
+      return () => {
+        alive = false;
+      };
+    }, [sig]);
+    return resolved;
   };
 
-  const item = (label, value) =>
+  const item = (label, value, sub) =>
     h(
       "div",
       { className: "megatech-agent-stats__item", key: label },
       h("dt", { className: "megatech-agent-stats__label" }, label),
       h("dd", { className: `megatech-agent-stats__value${typeof value === "string" && value.length > 12 ? " megatech-agent-stats__value--text" : ""}` }, value),
+      sub ? h("span", { className: "megatech-agent-stats__sub" }, sub) : null,
     );
 
-  /** The numbers of one agent, as a list of terms. */
-  function Numbers({ stats, now }) {
+  /** The numbers of one agent, as a list of terms (used in the profile Stats tab). */
+  function Numbers({ stats, model, now }) {
     const task = formatTask(stats.task);
-    // The task is a line of its own, outside the grid: an item that spans every column would keep the grid from collapsing its empty
-    // columns, and the figures of a working agent would sit in narrow columns while an idle agent's spread across the card.
+    const shownModel = model ?? stats.model;
     return h(
       React.Fragment,
       null,
@@ -1439,7 +1661,7 @@ export function apply(ctx) {
         item("Time working", formatDuration(stats.workingMs)),
         item("Commands run", String(stats.commands)),
         item("Last active", stats.lastActive ? formatAgo(stats.lastActive, now) : "never"),
-        stats.model ? item("Model", stats.model) : null,
+        shownModel ? item("Model", shownModel) : null,
         stats.context ? item("Context window used", formatContext(stats.context)) : null,
       ),
       stats.working ? h("dl", { className: "megatech-agent-stats__task" }, item("Doing now", task ?? "Working")) : null,
@@ -1451,87 +1673,54 @@ export function apply(ctx) {
   /** The tab in an agent's profile. */
   function AgentStatsTab({ agent }) {
     const { status } = useStore();
+    useFleet();
+    const info = useAgentInfo();
+    const resolvedModels = useAgentModels(info);
     const stats = store.statsFor(agent.pubkey);
     const now = useNow(Boolean(stats?.working));
     const shown = store.statsFor(agent.pubkey, now);
+    const fRow = fleet.row(agent.pubkey, now);
+    const model = resolveAgentModel({ info: info.get(agent.pubkey) ?? agent, row: fRow, stats: shown, resolved: resolvedModels.get(agent.pubkey) });
     return h(
       "div",
       { className: "megatech-agent-stats", "data-agent-stats": "tab" },
       shown
-        ? h(Numbers, { stats: shown, now })
+        ? h(Numbers, { stats: shown, model, now })
         : h("p", { className: "megatech-agent-stats__empty" }, "Nothing seen from this agent yet. Its numbers appear here while Buzz is open and it works."),
       h(StatusLine, { status }),
       h("p", { className: "megatech-agent-stats__note" }, NOTE),
     );
   }
 
-  /** The page: every agent that has reported. */
-  function AgentStatsPage() {
-    const { status } = useStore();
-    const names = useNames();
-    const busy = store.agents().some((stats) => stats.working);
-    const now = useNow(busy);
-    const rows = store.agents(now);
-    return h(
-      "div",
-      { className: "megatech-agent-stats megatech-agent-stats--page", "data-agent-stats": "page" },
-      h("div", { className: "megatech-agent-stats__head" }, h("h1", { className: "megatech-agent-stats__title" }, "Agent stats"), h("p", { className: "megatech-agent-stats__note" }, NOTE)),
-      h(StatusLine, { status }),
-      rows.length
-        ? h(
-            "ul",
-            { className: "megatech-agent-stats__list" },
-            rows.map((stats) =>
-              h(
-                "li",
-                { key: stats.agent, className: "megatech-agent-stats__card", "data-agent": stats.agent },
-                h(
-                  "div",
-                  { className: "megatech-agent-stats__who" },
-                  h("h2", { className: "megatech-agent-stats__name" }, names.get(stats.agent) ?? `Agent ${stats.agent.slice(0, 8)}`),
-                  h("span", { className: "megatech-agent-stats__badge", "data-working": String(stats.working) }, stats.working ? "Working" : "Idle"),
-                ),
-                h(Numbers, { stats, now }),
-              ),
-            ),
-          )
-        : h("p", { className: "megatech-agent-stats__empty" }, "No agent has reported yet. They appear here as soon as one of your agents works while Buzz is open."),
-    );
-  }
-
-  // The agent's profile is the click target. Buzz adds the tab only for agents it runs or hosts; an older Buzz has no `registerTab`.
+  // Profile tab for agents Buzz runs or hosts; an older Buzz has no `registerTab`.
   if (typeof ctx.agents.registerTab === "function") ctx.agents.registerTab({ id: "stats", title: "Stats", component: AgentStatsTab });
-  ctx.pages.register({ id: "stats", title: "Agent stats", primary: true, layout: "workspace", component: AgentStatsPage });
 
   // ---------------------------------------------------------------------------------------------------------------------------------
-  // The fleet page: every agent in one table, the last day at a glance, and one agent's detail with its live tool calls.
+  // The consolidated Agent fleet page: fleet overview (with model, doing now, context, commands, 24h histogram) + agent breakouts.
 
-  const useFleet = () => React.useSyncExternalStore(fleet.subscribe, fleet.snapshot);
-  const useAgentInfo = () => {
-    const snap = React.useSyncExternalStore(ctx.agents.subscribe, ctx.agents.snapshot);
-    return React.useMemo(() => new Map([...(snap?.running ?? []), ...(snap?.agents ?? [])].map((agent) => [agent.pubkey, agent])), [snap]);
-  };
   const STATE_LABEL = { working: "Working", failed: "Failed", idle: "Idle", down: "Down" };
   const MEDIUM_COLOR = { dm: "var(--accent-9,#3b82f6)", channel: "var(--green-9,#16a34a)", job: "var(--amber-9,#d97706)", solo: "var(--purple-9,#8b5cf6)" };
   const name = (info, agent) => info.get(agent)?.name ?? `Agent ${agent.slice(0, 8)}`;
   const hostOf = (info, row, local) => hostLabel(row.host, info.get(row.agent)?.place, local);
 
-  function safeAvatarUrl(raw) {
-    if (typeof raw !== "string" || !raw) return undefined;
-    try {
-      const parsed = new URL(raw);
-      if (parsed.protocol !== "https:" || parsed.username || parsed.password) return undefined;
-      return parsed.href;
-    } catch {
-      return undefined;
+  function Avatar({ info, agent, large = false }) {
+    const [failedSrc, setFailedSrc] = React.useState(undefined);
+    const session = ctx.relay.snapshot()?.session;
+    const src = resolveAvatarUrl(info.get(agent)?.picture, session);
+    const cls = large ? "megatech-fleet__avatar megatech-fleet__avatar--lg" : "megatech-fleet__avatar";
+    const size = large ? 38 : 28;
+    if (src && failedSrc !== src) {
+      return h("img", {
+        className: cls,
+        src,
+        alt: "",
+        width: size,
+        height: size,
+        referrerPolicy: "no-referrer",
+        onError: () => setFailedSrc(src),
+      });
     }
-  }
-
-  function Avatar({ info, agent }) {
-    const picture = safeAvatarUrl(info.get(agent)?.picture);
-    return picture
-      ? h("img", { className: "megatech-fleet__avatar", src: picture, alt: "", width: 24, height: 24, referrerPolicy: "no-referrer" })
-      : h("span", { className: "megatech-fleet__avatar megatech-fleet__avatar--blank", "aria-hidden": "true" }, name(info, agent).slice(0, 1));
+    return h("span", { className: `${cls} megatech-fleet__avatar--blank`, "aria-hidden": "true" }, name(info, agent).slice(0, 1).toUpperCase());
   }
 
   function StateBadge({ row, now }) {
@@ -1542,51 +1731,116 @@ export function apply(ctx) {
   function Result({ row, now }) {
     if (!row.result) return h("span", { className: "megatech-fleet__muted" }, "—");
     const word = row.result === "fail" ? `Fail${row.errorClass ? ` · ${row.errorClass.replace(/_/g, " ")}` : ""}` : "Success";
-    return h("span", { className: "megatech-fleet__result", "data-result": row.result }, `${word}, ${formatAgo(row.resultAt, now)}`);
+    const age = finite(row.resultAt) !== undefined ? `, ${formatAgo(row.resultAt, now)}` : "";
+    return h("span", { className: "megatech-fleet__result", "data-result": row.result }, `${word}${age}`);
   }
 
-  /** Turns per hour, the last 24 hours, stacked by medium. */
+  function OpenConversationButton({ turn }) {
+    const target = conversationTarget(turn, ctx.relay.snapshot());
+    if (!target) return null;
+    return h(
+      "button",
+      {
+        type: "button",
+        className: "megatech-fleet__btn",
+        // The host opens the thread beside its channel; a plugin page never navigates the window itself.
+        onClick: () => void Promise.resolve(ctx.navigation?.open?.(target, { focus: "preserve" })).catch(() => {}),
+      },
+      "Open conversation",
+    );
+  }
+
+  /** Turns per hour, the last 24 hours, stacked by medium, with Y-max and X-axis time labels. */
   function Histogram({ buckets }) {
-    const max = Math.max(1, ...buckets.map((b) => MEDIA.reduce((sum, m) => sum + b[m], 0)));
+    const totals = buckets.map((b) => MEDIA.reduce((sum, m) => sum + b[m], 0));
+    const total24h = totals.reduce((a, b) => a + b, 0);
+    const max = Math.max(1, ...totals);
     const width = 24 * 14;
-    const height = 64;
+    const height = 68;
     const bars = buckets.flatMap((bucket, i) => {
       let y = height;
       return MEDIA.filter((m) => bucket[m]).map((m) => {
-        const hgt = (bucket[m] / max) * (height - 4);
+        const hgt = (bucket[m] / max) * (height - 6);
         y -= hgt;
-        return h("rect", { key: `${i}-${m}`, x: i * 14 + 1, y, width: 12, height: hgt, fill: MEDIUM_COLOR[m] }, h("title", null, `${new Date(bucket.at).getHours()}:00 · ${MEDIUM_LABELS[m]}: ${bucket[m]}`));
+        const hr = new Date(bucket.at).toLocaleTimeString([], { hour: "numeric" });
+        return h("rect", { key: `${i}-${m}`, x: i * 14 + 2, y, width: 10, rx: 1.5, height: hgt, fill: MEDIUM_COLOR[m] }, h("title", null, `${hr} · ${MEDIUM_LABELS[m]}: ${bucket[m]}`));
       });
     });
+    const tickAt = (idx) => (buckets[idx] ? new Date(buckets[idx].at).toLocaleTimeString([], { hour: "numeric" }) : "");
     return h(
-      "figure",
-      { className: "megatech-fleet__chart" },
-      h("svg", { viewBox: `0 0 ${width} ${height}`, width: "100%", height, preserveAspectRatio: "none", role: "img", "aria-label": "Turns per hour, last 24 hours" }, bars),
+      "section",
+      { className: "megatech-fleet__card" },
       h(
-        "figcaption",
-        { className: "megatech-fleet__legend" },
-        "Turns per hour, last 24 h: ",
-        MEDIA.map((m) => h("span", { key: m, className: "megatech-fleet__key" }, h("i", { style: { background: MEDIUM_COLOR[m] } }), MEDIUM_LABELS[m])),
+        "div",
+        { className: "megatech-fleet__charthead" },
+        h(
+          "div",
+          { className: "megatech-fleet__charttitle" },
+          "Turns per hour, last 24 h",
+          h("span", { className: "megatech-fleet__pill" }, `${total24h} total`),
+        ),
+        h(
+          "div",
+          { className: "megatech-fleet__legend" },
+          MEDIA.map((m) => h("span", { key: m, className: "megatech-fleet__key" }, h("i", { style: { background: MEDIUM_COLOR[m] } }), MEDIUM_LABELS[m])),
+        ),
+      ),
+      h(
+        "figure",
+        { className: "megatech-fleet__chart" },
+        h(
+          "div",
+          { className: "megatech-fleet__chartbody" },
+          h("div", { className: "megatech-fleet__yaxis", "aria-hidden": "true" }, h("span", null, total24h ? String(max) : "0"), h("span", null, "0")),
+          h(
+            "svg",
+            { viewBox: `0 0 ${width} ${height}`, width: "100%", height, preserveAspectRatio: "none", role: "img", "aria-label": "Turns per hour, last 24 hours" },
+            h("line", { x1: 0, y1: height - 0.5, x2: width, y2: height - 0.5, stroke: "currentColor", strokeOpacity: 0.14, strokeWidth: 1 }),
+            bars,
+          ),
+        ),
+        h(
+          "div",
+          { className: "megatech-fleet__xaxis", "aria-hidden": "true" },
+          h("span", null, tickAt(0)),
+          h("span", null, tickAt(6)),
+          h("span", null, tickAt(12)),
+          h("span", null, tickAt(18)),
+          h("span", null, "Now"),
+        ),
       ),
     );
   }
 
   /** One agent's day in 15-minute cells: shade = time working, a red mark = a failed turn, grey = an agent that is down. */
-  function Strip({ cells, down }) {
+  function Strip({ cells, down, large = false }) {
     const cell = 15 * 60_000;
     return h(
       "div",
-      { className: "megatech-fleet__strip", "data-down": String(down), role: "img", "aria-label": "Activity, last 24 hours" },
-      cells.map((c) =>
-        h("span", {
-          key: c.at,
-          className: "megatech-fleet__cell",
-          "data-failed": String(c.failed),
-          style: { opacity: c.busy ? 0.25 + 0.75 * Math.min(1, c.busy / cell) : undefined },
-          "data-busy": String(c.busy > 0),
-          title: `${new Date(c.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}: ${Math.round(c.busy / 60_000)} min${c.failed ? ", failed turn" : ""}`,
-        }),
+      null,
+      h(
+        "div",
+        { className: large ? "megatech-fleet__strip megatech-fleet__strip--lg" : "megatech-fleet__strip", "data-down": String(down), role: "img", "aria-label": "Activity, last 24 hours" },
+        cells.map((c) =>
+          h("span", {
+            key: c.at,
+            className: "megatech-fleet__cell",
+            "data-failed": String(c.failed),
+            style: { opacity: c.busy ? 0.25 + 0.75 * Math.min(1, c.busy / cell) : undefined },
+            "data-busy": String(c.busy > 0),
+            title: `${new Date(c.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}: ${Math.round(c.busy / 60_000)} min${c.failed ? ", failed turn" : ""}`,
+          }),
+        ),
       ),
+      large
+        ? h(
+            "div",
+            { className: "megatech-fleet__stripaxis", "aria-hidden": "true" },
+            h("span", null, "24h ago"),
+            h("span", null, "12h ago"),
+            h("span", null, "Now"),
+          )
+        : null,
     );
   }
 
@@ -1594,45 +1848,88 @@ export function apply(ctx) {
     return h("button", { type: "button", className: "megatech-fleet__chip", "aria-pressed": String(on), onClick }, label);
   }
 
-  function FleetTable({ list, info, local, now, open }) {
+  function FleetTable({ list, info, resolvedModels, local, now, open }) {
     return h(
-      "table",
-      { className: "megatech-fleet__table" },
-      h("thead", null, h("tr", null, ["Agent", "State", "Medium", "Last result", "Summary", "Today", ""].map((label) => h("th", { key: label || "details", scope: "col" }, label)))),
+      "div",
+      { className: "megatech-fleet__tablewrap" },
       h(
-        "tbody",
-        null,
-        list.map((row) =>
-          h(
-            "tr",
-            { key: row.agent, "data-agent": row.agent, "data-state": row.state },
-            h(
-              "td",
-              null,
-              h("div", { className: "megatech-fleet__who" }, h(Avatar, { info, agent: row.agent }), h("div", null, h("div", { className: "megatech-fleet__name" }, name(info, row.agent)), h("div", { className: "megatech-fleet__muted" }, hostOf(info, row, local)))),
-              h(Strip, { cells: fleet.strip(row.agent, now), down: row.state === "down" }),
-            ),
-            h("td", null, h(StateBadge, { row, now })),
-            h("td", null, row.medium ? mediumLabel({ m: row.medium, ch: row.channel }) : "—"),
-            h("td", null, h(Result, { row, now })),
-            h("td", { className: "megatech-fleet__summary" }, row.summary ?? ""),
-            h("td", { className: "megatech-fleet__today" }, `${row.turns} turns · ${row.fails} failed · ${Math.round(row.workingMs / 60_000)} min`),
-            h("td", null, h("button", { type: "button", className: "megatech-fleet__link", onClick: () => open(row.agent) }, "Details")),
-          ),
+        "table",
+        { className: "megatech-fleet__table" },
+        h("thead", null, h("tr", null, ["Agent", "State", "Medium", "Last result", "Summary", "Today", ""].map((label) => h("th", { key: label || "details", scope: "col" }, label)))),
+        h(
+          "tbody",
+          null,
+          list.map((row) => {
+            const stats = store.statsFor(row.agent, now);
+            const agentInfo = info.get(row.agent);
+            const model = resolveAgentModel({ info: agentInfo, row, stats, resolved: resolvedModels.get(row.agent) });
+            const harness = agentInfo?.type ? formatHarness(agentInfo.type) : undefined;
+            const host = hostOf(info, row, local);
+            const task = stats?.working ? formatTask(stats.task) : undefined;
+            const ctxText = formatContext(stats?.context);
+            const turnsToday = Math.max(row.turns, stats?.turns ?? 0);
+            const workMsToday = Math.max(row.workingMs, stats?.workingMs ?? 0);
+            const cmdsToday = stats?.commands ?? 0;
+            return h(
+              "tr",
+              { key: row.agent, "data-agent": row.agent, "data-state": row.state },
+              h(
+                "td",
+                null,
+                h(
+                  "div",
+                  { className: "megatech-fleet__who" },
+                  h(Avatar, { info, agent: row.agent }),
+                  h(
+                    "div",
+                    { className: "megatech-fleet__ident" },
+                    h(
+                      "div",
+                      { className: "megatech-fleet__nameline" },
+                      h("button", { type: "button", className: "megatech-fleet__namebtn", onClick: () => open(row.agent) }, name(info, row.agent)),
+                      model ? h("span", { className: "megatech-fleet__model", title: model }, model) : null,
+                    ),
+                    h("div", { className: "megatech-fleet__muted" }, [host, harness].filter((v) => v && v !== "—").join(" · ") || "—"),
+                  ),
+                ),
+                h(Strip, { cells: fleet.strip(row.agent, now), down: row.state === "down" }),
+              ),
+              h(
+                "td",
+                null,
+                h(
+                  "div",
+                  { className: "megatech-fleet__statecol" },
+                  h(StateBadge, { row, now }),
+                  task ? h("span", { className: "megatech-fleet__doing", title: task }, task) : null,
+                  ctxText ? h("span", { className: "megatech-fleet__muted" }, `Ctx ${ctxText}`) : null,
+                ),
+              ),
+              h("td", null, row.medium ? mediumLabel({ m: row.medium, ch: row.channel }) : "—"),
+              h("td", null, h(Result, { row, now })),
+              h("td", { className: "megatech-fleet__summary" }, row.summary ?? ""),
+              h(
+                "td",
+                { className: "megatech-fleet__today" },
+                h("div", { className: "megatech-fleet__todaymain" }, `${turnsToday} ${turnsToday === 1 ? "turn" : "turns"} · ${formatDuration(workMsToday)}`),
+                h("div", { className: "megatech-fleet__muted" }, `${cmdsToday} cmds · ${row.fails} failed`),
+              ),
+              h("td", null, h("button", { type: "button", className: "megatech-fleet__btn", onClick: () => open(row.agent) }, "Details")),
+            );
+          }),
         ),
       ),
     );
   }
 
-  function TurnLine({ turn, now, expanded, toggle, focus, liveTurn }) {
+  function TurnLine({ turn, now, expanded, toggle, focusSeq, liveTurn }) {
     const calls = fleet.calls(turn.a, turn.t);
-    const target = conversationTarget(turn, ctx.relay.snapshot());
     const ref = React.useRef(null);
     React.useEffect(() => {
-      if (focus) ref.current?.scrollIntoView?.({ block: "nearest" });
-    }, [focus]);
+      if (focusSeq) ref.current?.scrollIntoView?.({ block: "nearest" });
+    }, [focusSeq]);
     const live = turn.e === undefined && fleet.isWorking(turn.k);
-    const duration = turn.e !== undefined ? formatDuration(turn.e - turn.s) : live ? `${formatDuration(now - turn.s)}, running` : "no end seen";
+    const duration = turn.e !== undefined ? formatDuration(Math.max(0, turn.e - turn.s)) : live ? `${formatDuration(now - turn.s)} · live` : "no end seen";
     const count = Math.max(turn.n ?? 0, calls.length);
     return h(
       "li",
@@ -1640,12 +1937,12 @@ export function apply(ctx) {
       h(
         "div",
         { className: "megatech-fleet__turnhead" },
-        h("button", { type: "button", className: "megatech-fleet__turntime", "aria-expanded": String(expanded), onClick: toggle }, new Date(turn.s).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })),
-        h("span", null, mediumLabel(turn)),
-        h("span", null, duration),
-        h("span", { "data-result": turn.r ?? "open" }, turn.r === "fail" ? `Fail${turn.x ? ` · ${turn.x.replace(/_/g, " ")}` : ""}` : turn.r === "ok" ? "Success" : "—"),
-        h("span", { className: "megatech-fleet__summary" }, turn.sum ?? ""),
-        h("button", { type: "button", className: "megatech-fleet__link", "data-tools": turn.k, "aria-expanded": String(expanded), onClick: toggle }, `${count} ${count === 1 ? "tool" : "tools"}`),
+        h("button", { type: "button", className: "megatech-fleet__turntime", "aria-expanded": String(expanded), onClick: toggle }, formatTurnTime(turn.s, now)),
+        h("span", { className: "megatech-fleet__turnmed", title: mediumLabel(turn) }, mediumLabel(turn)),
+        h("span", { className: "megatech-fleet__turndur" }, duration),
+        h("span", { "data-result": turn.r ?? "open" }, turn.r === "fail" ? `Fail${turn.x ? ` · ${turn.x.replace(/_/g, " ")}` : ""}` : turn.r === "ok" ? "Success" : live ? "Running" : "—"),
+        h("span", { className: "megatech-fleet__summary", title: turn.sum ?? "" }, turn.sum ?? ""),
+        h("button", { type: "button", className: "megatech-fleet__btn", "data-tools": turn.k, "aria-expanded": String(expanded), onClick: toggle }, `${count} ${count === 1 ? "tool" : "tools"}`),
       ),
       expanded
         ? h(
@@ -1657,21 +1954,10 @@ export function apply(ctx) {
             turn.k === liveTurn
               ? h("p", { className: "megatech-fleet__muted" }, "In progress, see Live turn.")
               : calls.length
-                ? h(Calls, { calls, now })
+                ? h(Calls, { calls, turn, live, now })
                 : h("p", { className: "megatech-fleet__muted" }, "No tool calls of this turn were seen on this computer, or they are older than two days."),
             !live && calls.length && turn.n > calls.length ? h("p", { className: "megatech-fleet__muted" }, `${turn.n - calls.length} more ran before Buzz was listening.`) : null,
-            target
-              ? h(
-                  "button",
-                  {
-                    type: "button",
-                    className: "megatech-fleet__link",
-                    // The host opens the thread beside its channel; a plugin page never navigates the window itself.
-                    onClick: () => void Promise.resolve(ctx.navigation?.open?.(target, { focus: "preserve" })).catch(() => {}),
-                  },
-                  "Open conversation",
-                )
-              : null,
+            h("div", { className: "megatech-fleet__turnactions" }, h(OpenConversationButton, { turn })),
           )
         : null,
     );
@@ -1679,14 +1965,14 @@ export function apply(ctx) {
 
   /** What a turn's frames said about it: only the fields they carried. */
   function TurnFacts({ turn, now, live }) {
-    const time = (at) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    const time = (at) => (dayKey(at) === dayKey(now) ? new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : new Date(at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" }));
     const number = (n) => (n === undefined ? undefined : n.toLocaleString());
     const facts = [
       ["Summary", turn.sum],
       ["Medium", mediumLabel(turn)],
       ["Started", time(turn.s)],
       ["Ended", turn.e !== undefined ? time(turn.e) : live ? "running" : undefined],
-      ["Duration", turn.e !== undefined ? formatDuration(turn.e - turn.s) : live ? formatDuration(now - turn.s) : undefined],
+      ["Duration", turn.e !== undefined ? formatDuration(Math.max(0, turn.e - turn.s)) : live ? formatDuration(now - turn.s) : undefined],
       ["Result", turn.r === "fail" ? `Fail${turn.x ? ` · ${turn.x.replace(/_/g, " ")}` : ""}` : turn.r === "ok" ? "Success" : undefined],
       ["Model", turn.mo],
       ["Tokens in", number(turn.ti)],
@@ -1721,16 +2007,27 @@ export function apply(ctx) {
       ["Longest gap between turns", (m) => duration(m.longestGap)],
     ];
     return h(
-      "table",
-      { className: "megatech-fleet__table megatech-fleet__metrics" },
-      h("thead", null, h("tr", null, h("th", { scope: "col" }, ""), spans.map(([label]) => h("th", { key: label, scope: "col" }, label)))),
-      h("tbody", null, lines.map(([label, show]) => h("tr", { key: label }, h("th", { scope: "row" }, label), spans.map(([span, m]) => h("td", { key: span }, show(m)))))),
+      "div",
+      { className: "megatech-fleet__tablewrap" },
+      h(
+        "table",
+        { className: "megatech-fleet__table megatech-fleet__metrics" },
+        h("thead", null, h("tr", null, h("th", { scope: "col" }, "Metric"), spans.map(([label]) => h("th", { key: label, scope: "col" }, label)))),
+        h("tbody", null, lines.map(([label, show]) => h("tr", { key: label }, h("th", { scope: "row" }, label), spans.map(([span, m]) => h("td", { key: span }, show(m)))))),
+      ),
     );
   }
 
-  function CallSearch({ agent, now, jump }) {
-    const [query, setQuery] = React.useState("");
-    const found = fleet.searchCalls(agent, query);
+  function callStatusLabel(call, turn, live) {
+    if (call.status === "failed") return "fail";
+    if (call.status === "completed") return "ok";
+    return live && turn?.e === undefined ? "…" : "—";
+  }
+
+  function CallSearch({ agent, now, jump, initialQuery = "" }) {
+    const [query, setQuery] = React.useState(initialQuery);
+    const trimmed = query.trim();
+    const found = trimmed ? fleet.searchCalls(agent, trimmed) : fleet.recentCalls(agent, 25);
     const shown = found.slice(0, 100);
     return h(
       "div",
@@ -1743,124 +2040,239 @@ export function apply(ctx) {
         value: query,
         onChange: (event) => setQuery(event.target.value),
       }),
-      query.trim()
-        ? found.length
-          ? h(
-              "ol",
-              { className: "megatech-fleet__calls megatech-fleet__hits" },
-              shown.map(({ call, turn }) =>
-                h(
-                  "li",
-                  { key: `${turn.k}:${call.id}`, "data-status": call.status ?? "pending" },
-                  h("button", { type: "button", className: "megatech-fleet__link", onClick: () => jump(turn.k) }, new Date(call.s).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })),
-                  h("span", { className: "megatech-fleet__callname" }, TOOL_LABELS.get(call.title) ?? call.title ?? "Tool"),
-                  h("span", { className: "megatech-fleet__muted" }, [call.detail, call.err].filter(Boolean).join(" · ")),
-                  h("span", null, call.e !== undefined ? formatDuration(call.e - call.s) : formatDuration(now - call.s)),
-                  h("span", { "data-status": call.status ?? "pending" }, call.status === "failed" ? "fail" : call.status === "completed" ? "ok" : "…"),
-                ),
-              ),
-            )
-          : h("p", { className: "megatech-fleet__muted" }, "No tool call matches.")
-        : null,
-      found.length > shown.length && query.trim() ? h("p", { className: "megatech-fleet__muted" }, `Showing the newest ${shown.length} of ${found.length}.`) : null,
+      !trimmed && shown.length ? h("p", { className: "megatech-fleet__muted" }, `Showing the ${shown.length} most recent tool calls. Type to search all retained calls.`) : null,
+      shown.length
+        ? h(
+            "ol",
+            { className: "megatech-fleet__calls megatech-fleet__hits" },
+            shown.map(({ call, turn }) => {
+              const live = turn.e === undefined && fleet.isWorking(turn.k);
+              const detailText = [call.detail, call.err].filter(Boolean).join(" · ");
+              return h(
+                "li",
+                { key: `${turn.k}:${call.id}`, "data-status": call.status ?? "pending" },
+                h("button", { type: "button", className: "megatech-fleet__link", onClick: () => jump(turn.k) }, formatTurnTime(call.s, now)),
+                h("span", { className: "megatech-fleet__callname", title: TOOL_LABELS.get(call.title) ?? call.title ?? "Tool" }, TOOL_LABELS.get(call.title) ?? call.title ?? "Tool"),
+                h("span", { className: "megatech-fleet__muted", title: detailText }, detailText),
+                h("span", null, formatCallDuration(call, turn, live, now)),
+                h("span", { "data-status": call.status ?? "pending" }, callStatusLabel(call, turn, live)),
+              );
+            }),
+          )
+        : h("p", { className: "megatech-fleet__muted" }, trimmed ? "No tool call matches." : "No tool calls retained for this agent yet."),
+      found.length > shown.length && trimmed ? h("p", { className: "megatech-fleet__muted" }, `Showing the newest ${shown.length} of ${found.length}.`) : null,
     );
   }
 
-  function Calls({ calls, now }) {
+  function Calls({ calls, turn, live = false, now }) {
     return h(
       "ol",
       { className: "megatech-fleet__calls" },
-      calls.map((call) =>
-        h(
+      calls.map((call) => {
+        const detailText = [call.detail, call.err].filter(Boolean).join(" · ");
+        return h(
           "li",
           { key: call.id, "data-status": call.status ?? "pending" },
-          h("span", { className: "megatech-fleet__callname" }, TOOL_LABELS.get(call.title) ?? call.title ?? "Tool"),
-          h("span", { className: "megatech-fleet__muted" }, [call.detail, call.err].filter(Boolean).join(" · ")),
-          h("span", null, call.e !== undefined ? formatDuration(call.e - call.s) : formatDuration(now - call.s)),
-          h("span", { "data-status": call.status ?? "pending" }, call.status === "failed" ? "fail" : call.status === "completed" ? "ok" : "…"),
-        ),
-      ),
+          h("span", { className: "megatech-fleet__callname", title: TOOL_LABELS.get(call.title) ?? call.title ?? "Tool" }, TOOL_LABELS.get(call.title) ?? call.title ?? "Tool"),
+          h("span", { className: "megatech-fleet__muted", title: detailText }, detailText),
+          h("span", null, formatCallDuration(call, turn, live, now)),
+          h("span", { "data-status": call.status ?? "pending" }, callStatusLabel(call, turn, live)),
+        );
+      }),
     );
   }
 
-  function Detail({ agent, info, local, now, back }) {
+  function Detail({ agent, info, resolvedModels, local, now, back, initialTab = "turns", initialOpen, initialQuery = "" }) {
     const row = fleet.row(agent, now);
     const stats = store.statsFor(agent, now);
-    const error = fleet.lastError(agent);
+    const agentInfo = info.get(agent);
+    const model = resolveAgentModel({ info: agentInfo, row, stats, resolved: resolvedModels.get(agent) });
+    const harness = formatHarness(agentInfo?.type);
+    const error = row.lastError ?? fleet.lastError(agent);
     const history = fleet.history(agent);
+    const [tab, setTab] = React.useState(initialTab);
     const [more, setMore] = React.useState(0);
-    const [open, setOpen] = React.useState(undefined);
+    const [open, setOpen] = React.useState(initialOpen);
+    const [focus, setFocus] = React.useState(undefined);
     const current = history.find((turn) => turn.e === undefined && fleet.isWorking(turn.k));
     const today = dayKey(now);
     const base = Math.max(10, history.filter((turn) => dayKey(turn.s) === today).length);
     const shown = base + more;
-    const [focus, setFocus] = React.useState(undefined);
-    // A search hit opens its turn in the list, loading more turns until it is shown.
+    const failures = history.filter((turn) => turn.r === "fail").slice(0, 50);
+    const m7 = fleet.metrics(agent, now - 7 * DAY_MS, now);
+    const todayStart = new Date(now);
+    todayStart.setHours(0, 0, 0, 0);
+    const mToday = fleet.metrics(agent, todayStart.getTime(), now);
+    const turnsToday = Math.max(row.turns, stats?.turns ?? 0);
+    const workMsToday = Math.max(row.workingMs, stats?.workingMs ?? 0);
+    const cmdsToday = stats?.commands ?? 0;
+    const task = stats?.working ? formatTask(stats.task) : undefined;
+    // A tool-call hit switches back to Turns, loads enough rows, expands the turn, and always scrolls even on repeated clicks.
     const jump = (key) => {
       const index = history.findIndex((turn) => turn.k === key);
       if (index >= shown) setMore(index + 1 - base);
+      setTab("turns");
       setOpen(key);
-      setFocus(key);
+      setFocus((prev) => ({ key, seq: (prev?.seq ?? 0) + 1 }));
     };
-    const failures = history.filter((turn) => turn.r === "fail").slice(0, 20);
+    const tabBtn = (id, label, count, failTone = false) =>
+      h(
+        "button",
+        { type: "button", role: "tab", className: "megatech-fleet__tab", "aria-selected": String(tab === id), onClick: () => setTab(id) },
+        label,
+        count !== undefined ? h("span", { className: failTone && count > 0 ? "megatech-fleet__tabcount megatech-fleet__tabcount--fail" : "megatech-fleet__tabcount" }, String(count)) : null,
+      );
     return h(
       "div",
       { className: "megatech-fleet__detail", "data-agent": agent },
-      h("button", { type: "button", className: "megatech-fleet__link", onClick: back }, "← All agents"),
       h(
         "div",
-        { className: "megatech-fleet__who" },
-        h(Avatar, { info, agent }),
-        h("h1", { className: "megatech-agent-stats__title" }, name(info, agent)),
-        h(StateBadge, { row, now }),
+        { className: "megatech-fleet__detailtop" },
+        h("button", { type: "button", className: "megatech-fleet__btn", onClick: back }, "← All agents"),
+        h("span", { className: "megatech-fleet__muted" }, row.last ? `Last active ${formatAgo(row.last, now)}` : "No activity seen yet"),
       ),
+      h(
+        "section",
+        { className: "megatech-fleet__card" },
+        h(
+          "div",
+          { className: "megatech-fleet__who" },
+          h(Avatar, { info, agent, large: true }),
+          h(
+            "div",
+            { className: "megatech-fleet__ident" },
+            h(
+              "div",
+              { className: "megatech-fleet__nameline" },
+              h("h1", { className: "megatech-agent-stats__title" }, name(info, agent)),
+              h(StateBadge, { row, now }),
+              model ? h("span", { className: "megatech-fleet__model", title: model }, model) : null,
+            ),
+            h(
+              "div",
+              { className: "megatech-fleet__meta" },
+              h("span", { className: "megatech-fleet__pill", title: agentInfo?.type ?? "" }, `Harness: ${harness}`),
+              h("span", { className: "megatech-fleet__pill" }, `Host: ${hostOf(info, row, local)}`),
+              row.medium ? h("span", { className: "megatech-fleet__pill" }, `Medium: ${mediumLabel({ m: row.medium, ch: row.channel })}`) : null,
+            ),
+          ),
+        ),
+        h(Strip, { cells: fleet.strip(agent, now), down: row.state === "down", large: true }),
+      ),
+      current
+        ? h(
+            "section",
+            { className: "megatech-fleet__banner megatech-fleet__banner--live" },
+            h(
+              "div",
+              { className: "megatech-fleet__bannerhead" },
+              h("h2", { className: "megatech-fleet__h2" }, "Live turn"),
+              h("span", { className: "megatech-fleet__muted" }, [formatDuration(now - current.s), task ?? "Working", current.m ? mediumLabel(current) : undefined].filter(Boolean).join(" · ")),
+            ),
+            fleet.calls(agent, current.t).length
+              ? h(Calls, { calls: fleet.calls(agent, current.t), turn: current, live: true, now })
+              : h("p", { className: "megatech-fleet__muted" }, task ? `Doing now: ${task}` : "Waiting for tool calls…"),
+          )
+        : null,
+      error
+        ? h(
+            "section",
+            { className: "megatech-fleet__banner megatech-fleet__banner--error" },
+            h(
+              "div",
+              { className: "megatech-fleet__bannerhead" },
+              h("h2", { className: "megatech-fleet__h2" }, `Last error${error.errorClass ? ` · ${error.errorClass.replace(/_/g, " ")}` : ""}, ${formatAgo(error.at, now)}`),
+              error.turn ? h(OpenConversationButton, { turn: error.turn }) : null,
+            ),
+            h("pre", null, error.text),
+          )
+        : null,
       h(
         "dl",
         { className: "megatech-agent-stats__grid" },
-        item("Host", hostOf(info, row, local)),
-        item("Medium", row.medium ? mediumLabel({ m: row.medium, ch: row.channel }) : "—"),
-        item("Last result", h(Result, { row, now })),
-        item("Summary", row.summary ?? "—"),
-        item("Today", `${row.turns} turns · ${row.fails} failed · ${Math.round(row.workingMs / 60_000)} min`),
-        item("Model", stats?.model ?? "—"),
-        item("Harness", info.get(agent)?.type ?? "—"),
-        item("Context window used", formatContext(stats?.context) ?? "—"),
+        item("Turns today", String(turnsToday), `${m7.turns} in 7d`),
+        item("Time working", formatDuration(workMsToday), `${row.fails} failed today`),
+        item("Commands run", String(cmdsToday), mToday.toolsPerTurn !== undefined ? `${mToday.toolsPerTurn.toFixed(1)} tools/turn` : undefined),
+        item("Fail rate (7d)", m7.failRate === undefined ? "—" : `${Math.round(m7.failRate * 100)}%`, m7.gatewayErrors ? `${m7.gatewayErrors} gateway errors` : undefined),
+        item("Duration p50 / p95", `${m7.p50 === undefined ? "—" : formatDuration(m7.p50)} / ${m7.p95 === undefined ? "—" : formatDuration(m7.p95)}`, "7-day turns"),
+        stats?.context
+          ? item("Context window", formatContext(stats.context), model ?? undefined)
+          : mToday.tokIn !== undefined || mToday.tokOut !== undefined
+            ? item("Tokens today", `${formatCompactNumber(mToday.tokIn ?? 0)} in / ${formatCompactNumber(mToday.tokOut ?? 0)} out`, model ?? undefined)
+            : item("Model", model ?? "—", harness !== "—" ? harness : undefined),
       ),
-      error ? h("div", { className: "megatech-fleet__error" }, h("h2", null, `Last error, ${formatAgo(error.at, now)}`), h("pre", null, error.text)) : null,
-      h(Metrics, { agent, now }),
-      h("h2", { className: "megatech-fleet__h2" }, "Live turn"),
-      current ? h(Calls, { calls: fleet.calls(agent, current.t), now }) : h("p", { className: "megatech-fleet__muted" }, "Not working right now."),
-      h("h2", { className: "megatech-fleet__h2" }, "Tool calls"),
-      h(CallSearch, { agent, now, jump }),
-      h("h2", { className: "megatech-fleet__h2" }, "Turns"),
       h(
-        "ol",
-        { className: "megatech-fleet__turns" },
-        history
-          .slice(0, shown)
-          .map((turn) => h(TurnLine, { key: turn.k, turn, now, liveTurn: current?.k, expanded: open === turn.k, focus: focus === turn.k, toggle: () => setOpen(open === turn.k ? undefined : turn.k) })),
+        "div",
+        { className: "megatech-fleet__tabs", role: "tablist", "aria-label": "Agent detail sections" },
+        tabBtn("turns", "Turns", history.length),
+        tabBtn("failures", "Failures", failures.length, true),
+        tabBtn("calls", "Tool calls"),
+        tabBtn("metrics", "Metrics"),
       ),
-      history.length > shown ? h("button", { type: "button", className: "megatech-fleet__link", onClick: () => setMore(more + 50) }, "Load more") : null,
-      h("h2", { className: "megatech-fleet__h2" }, "Failures"),
-      failures.length
+      tab === "turns"
         ? h(
-            "ol",
-            { className: "megatech-fleet__turns" },
-            failures.map((turn) => h(TurnLine, { key: `f-${turn.k}`, turn, now, expanded: open === `f-${turn.k}`, toggle: () => setOpen(open === `f-${turn.k}` ? undefined : `f-${turn.k}`) })),
+            "section",
+            { className: "megatech-fleet__card" },
+            history.length
+              ? h(
+                  React.Fragment,
+                  null,
+                  h(
+                    "ol",
+                    { className: "megatech-fleet__turns" },
+                    history.slice(0, shown).map((turn) =>
+                      h(TurnLine, {
+                        key: turn.k,
+                        turn,
+                        now,
+                        liveTurn: current?.k,
+                        expanded: open === turn.k,
+                        focusSeq: focus?.key === turn.k ? focus.seq : 0,
+                        toggle: () => setOpen(open === turn.k ? undefined : turn.k),
+                      }),
+                    ),
+                  ),
+                  history.length > shown ? h("div", null, h("button", { type: "button", className: "megatech-fleet__btn", onClick: () => setMore(more + 50) }, `Load more (${history.length - shown} remaining)`)) : null,
+                )
+              : h("p", { className: "megatech-fleet__muted" }, "No turns recorded for this agent yet."),
           )
-        : h("p", { className: "megatech-fleet__muted" }, "No failed turns in the last two weeks."),
+        : null,
+      tab === "failures"
+        ? h(
+            "section",
+            { className: "megatech-fleet__card" },
+            failures.length
+              ? h(
+                  "ol",
+                  { className: "megatech-fleet__turns" },
+                  failures.map((turn) =>
+                    h(TurnLine, {
+                      key: `f-${turn.k}`,
+                      turn,
+                      now,
+                      expanded: open === `f-${turn.k}`,
+                      toggle: () => setOpen(open === `f-${turn.k}` ? undefined : `f-${turn.k}`),
+                    }),
+                  ),
+                )
+              : h("p", { className: "megatech-fleet__muted" }, "No failed turns in the last two weeks."),
+          )
+        : null,
+      tab === "calls" ? h("section", { className: "megatech-fleet__card" }, h(CallSearch, { agent, now, jump, initialQuery })) : null,
+      tab === "metrics" ? h(Metrics, { agent, now }) : null,
     );
   }
 
-  function FleetPage() {
+  function FleetPage({ initialAgent, initialTab, initialOpen, initialQuery } = {}) {
     const { status } = useStore();
     useFleet();
     const info = useAgentInfo();
-    const [selected, setSelected] = React.useState(undefined);
+    const resolvedModels = useAgentModels(info);
+    const [selected, setSelected] = React.useState(initialAgent);
     const [filters, setFilters] = React.useState(() => loadFilters(safeStorage()));
     const { medium, failedOnly } = filters;
-    const now = useNow(fleet.hasWorking());
-    const agents = new Set([...fleet.agents(), ...[...info.values()].map((agent) => agent.pubkey)]);
+    const now = useNow(fleet.hasWorking() || store.agents().some((s) => s.working));
+    const agents = new Set([...fleet.agents(), ...store.agents().map((s) => s.agent), ...[...info.values()].map((agent) => agent.pubkey)]);
     const all = sortFleet([...agents].map((agent) => fleet.row(agent, now)));
     const local = localHosts(all.map((row) => ({ host: row.host, place: info.get(row.agent)?.place })));
     const hosts = [...new Set(all.map((row) => hostOf(info, row, local)))].sort();
@@ -1879,22 +2291,63 @@ export function apply(ctx) {
       saveFilters(safeStorage(), next);
       setFilters(next);
     };
-    if (selected) return h("div", { className: "megatech-agent-stats megatech-agent-stats--page", "data-agent-stats": "fleet-detail" }, h(Detail, { agent: selected, info, local, now, back: () => setSelected(undefined) }));
+    if (selected) {
+      return h(
+        "div",
+        { className: "megatech-agent-stats megatech-agent-stats--page", "data-agent-stats": "fleet-detail" },
+        h(Detail, { key: selected, agent: selected, info, resolvedModels, local, now, back: () => setSelected(undefined), initialTab, initialOpen, initialQuery }),
+      );
+    }
     const list = all.filter((row) => (!host || hostOf(info, row, local) === host) && (!medium || row.medium === medium) && (!failedOnly || row.state === "failed"));
+    const workingCount = all.filter((r) => r.state === "working").length;
+    const failedCount = all.filter((r) => r.state === "failed").length;
+    const onlineCount = all.filter((r) => r.state !== "down").length;
+    const totalTurnsToday = all.reduce((sum, r) => sum + Math.max(r.turns, store.statsFor(r.agent, now)?.turns ?? 0), 0);
+    const totalWorkMs = all.reduce((sum, r) => sum + Math.max(r.workingMs, store.statsFor(r.agent, now)?.workingMs ?? 0), 0);
+    const totalCmdsToday = all.reduce((sum, r) => sum + (store.statsFor(r.agent, now)?.commands ?? 0), 0);
+    const hasFilters = Boolean(host || medium || failedOnly);
     return h(
       "div",
       { className: "megatech-agent-stats megatech-agent-stats--page", "data-agent-stats": "fleet" },
-      h("div", { className: "megatech-agent-stats__head" }, h("h1", { className: "megatech-agent-stats__title" }, "Agent fleet"), h("p", { className: "megatech-agent-stats__note" }, FLEET_NOTE)),
-      h(StatusLine, { status }),
+      h(
+        "div",
+        { className: "megatech-agent-stats__head" },
+        h(
+          "div",
+          { className: "megatech-agent-stats__headmain" },
+          h("h1", { className: "megatech-agent-stats__title" }, "Agent fleet"),
+          h("p", { className: "megatech-agent-stats__note" }, FLEET_NOTE),
+        ),
+        h(StatusLine, { status }),
+      ),
+      h(
+        "dl",
+        { className: "megatech-agent-stats__grid" },
+        item("Agents", `${onlineCount} / ${all.length}`, failedCount ? `${failedCount} failed` : "all healthy"),
+        item("Working now", String(workingCount), workingCount ? "active turns" : "idle"),
+        item("Turns today", String(totalTurnsToday)),
+        item("Time working", formatDuration(totalWorkMs)),
+        item("Commands today", String(totalCmdsToday)),
+      ),
       h(Histogram, { buckets: fleet.histogram(now) }),
       h(
         "div",
-        { className: "megatech-fleet__chips", role: "group", "aria-label": "Filter" },
-        hosts.map((value) => h(Chip, { key: `h-${value}`, on: host === value, label: value, onClick: () => choose({ host: host === value ? undefined : value }) })),
-        MEDIA.map((value) => h(Chip, { key: `m-${value}`, on: medium === value, label: MEDIUM_LABELS[value], onClick: () => choose({ medium: medium === value ? undefined : value }) })),
-        h(Chip, { on: failedOnly, label: "Failed only", onClick: () => choose({ failedOnly: !failedOnly }) }),
+        { className: "megatech-fleet__toolbar" },
+        h(
+          "div",
+          { className: "megatech-fleet__chips", role: "group", "aria-label": "Filter" },
+          hosts.map((value) => h(Chip, { key: `h-${value}`, on: host === value, label: value, onClick: () => choose({ host: host === value ? undefined : value }) })),
+          hosts.length ? h("span", { className: "megatech-fleet__sep", "aria-hidden": "true" }) : null,
+          MEDIA.map((value) => h(Chip, { key: `m-${value}`, on: medium === value, label: MEDIUM_LABELS[value], onClick: () => choose({ medium: medium === value ? undefined : value }) })),
+          h("span", { className: "megatech-fleet__sep", "aria-hidden": "true" }),
+          h(Chip, { on: failedOnly, label: failedCount ? `Failed only (${failedCount})` : "Failed only", onClick: () => choose({ failedOnly: !failedOnly }) }),
+          hasFilters ? h("button", { type: "button", className: "megatech-fleet__link", onClick: () => choose({ host: undefined, medium: undefined, failedOnly: false }) }, "Clear") : null,
+        ),
+        h("span", { className: "megatech-fleet__muted" }, hasFilters ? `Showing ${list.length} of ${all.length}` : `${all.length} ${all.length === 1 ? "agent" : "agents"}`),
       ),
-      list.length ? h(FleetTable, { list, info, local, now, open: setSelected }) : h("p", { className: "megatech-agent-stats__empty" }, "No agent matches."),
+      list.length
+        ? h(FleetTable, { list, info, resolvedModels, local, now, open: setSelected })
+        : h("p", { className: "megatech-agent-stats__empty" }, all.length ? "No agent matches." : "No agent has reported yet. They appear here as soon as one of your agents works while Buzz is open."),
     );
   }
 

@@ -54,7 +54,7 @@ afterEach(() => {
 });
 
 /** A Buzz with one telemetry store. `held` is what the session holds now; `push` changes it and tells whoever subscribed. */
-function fakeBuzz({ agentActivity = true, tabs = true, status = "ready", names = [] } = {}) {
+function fakeBuzz({ agentActivity = true, tabs = true, status = "ready", names = [], types = [], media } = {}) {
   const log = { activated: 0, released: 0, subscribed: 0, unsubscribed: 0 };
   const held = { status: "listening", records: [], turns: [] };
   const watchers = new Set();
@@ -63,7 +63,8 @@ function fakeBuzz({ agentActivity = true, tabs = true, status = "ready", names =
     snapshot: () => held,
     subscribe: (listener) => (log.subscribed++, watchers.add(listener), () => (log.unsubscribed++, watchers.delete(listener))),
   };
-  const session = agentActivity === true ? { agentActivity: activity } : agentActivity === false ? {} : { agentActivity };
+  const baseSession = agentActivity === true ? { agentActivity: activity } : agentActivity === false ? {} : { agentActivity };
+  const session = media ? { ...baseSession, media } : baseSession;
   const relayListeners = new Set();
   const connection = { status, session, scope: "community-a", viewer: "ef".repeat(32), origin: "wss://relay.example" };
   const opened = [];
@@ -73,7 +74,12 @@ function fakeBuzz({ agentActivity = true, tabs = true, status = "ready", names =
     react: fakeReact,
     effect: (fn) => void cleanups.push(fn()),
     relay: { snapshot: () => connection, subscribe: (listener) => (relayListeners.add(listener), () => relayListeners.delete(listener)) },
-    agents: { subscribe: () => () => {}, snapshot: () => ({ agents: names, running: [] }), ...(tabs ? { registerTab: (tab) => registered.tabs.push(tab) } : {}) },
+    agents: {
+      subscribe: () => () => {},
+      snapshot: () => ({ agents: names, running: [] }),
+      types: () => types,
+      ...(tabs ? { registerTab: (tab) => registered.tabs.push(tab) } : {}),
+    },
     pages: { register: (page) => registered.pages.push(page) },
     navigation: { open: async (target, options) => (opened.push([target, options]), { status: "opened" }) },
   };
@@ -94,17 +100,16 @@ function fakeBuzz({ agentActivity = true, tabs = true, status = "ready", names =
     dispose: () => cleanups.splice(0).forEach((cleanup) => cleanup?.()),
   };
 }
-const page = (buzz) => buzz.registered.pages[0].component({});
+const page = (buzz, props = {}) => buzz.registered.pages[0].component(props);
 const tab = (buzz, agent = AGENT) => buzz.registered.tabs[0].component({ agent: { pubkey: agent, name: "Scout" } });
 
-test("it declares what it needs, registers a Stats tab, the stats page and the fleet page, and adds one style that it removes again", () => {
+test("it declares what it needs, registers a Stats tab and one consolidated Agent fleet page, and adds one style that it removes again", () => {
   assert.deepEqual(plugin.inject, ["react", "relay", "agents", "pages", "navigation"]);
   const buzz = fakeBuzz();
   plugin.apply(buzz.ctx);
   assert.deepEqual(buzz.registered.tabs.map((entry) => [entry.id, entry.title]), [["stats", "Stats"]]);
   assert.equal(buzz.registered.tabs[0].when, undefined, "shown for every agent Buzz gives a tab to");
   assert.deepEqual(buzz.registered.pages.map((entry) => [entry.id, entry.title, entry.primary, entry.layout]), [
-    ["stats", "Agent stats", true, "workspace"],
     ["fleet", "Agent fleet", true, "workspace"],
   ]);
   assert.equal(appended, 1);
@@ -159,36 +164,40 @@ test("when Buzz itself says the telemetry is unavailable, the page says that, no
   buzz.dispose();
 });
 
-test("an older Buzz with no tabs still gets the pages", () => {
+test("an older Buzz with no tabs still gets the consolidated fleet page", () => {
   const buzz = fakeBuzz({ tabs: false });
   assert.doesNotThrow(() => plugin.apply(buzz.ctx));
   assert.equal(buzz.registered.tabs.length, 0);
-  assert.equal(buzz.registered.pages.length, 2);
+  assert.equal(buzz.registered.pages.length, 1);
+  assert.equal(buzz.registered.pages[0].id, "fleet");
 });
 
-test("the page lists agents by name with their numbers, busy first, and says what the working one is doing", () => {
-  const buzz = fakeBuzz({ names: [{ pubkey: AGENT, name: "Scout" }] });
+test("the consolidated fleet page lists agents by name with their model, commands, and live task, busy first", () => {
+  const buzz = fakeBuzz({
+    names: [{ pubkey: AGENT, name: "Scout", place: "here", type: "buzz.goose/goose", config: { model: "spark-glm-nothink" } }],
+  });
   plugin.apply(buzz.ctx);
-  assert.match(text(page(buzz)), /No agent has reported yet/);
   const now = Date.now();
   const at = (offset) => new Date(now + offset).toISOString();
   const ev = (kind, turnId, offset, extra = {}) => ({ kind, turnId, seq: 1, channelId: "room", timestamp: at(offset), ...extra });
   const records = [
     frame(ev("turn_started", "t1", -5 * MIN, { startedAt: at(-5 * MIN) })),
     frame(ev("acp_read", "t1", -4 * MIN, { payload: { method: "session/update", params: { update: { sessionUpdate: "tool_call", toolCallId: "c1", title: "Bash", kind: "execute", rawInput: { command: "npm test" } } } } })),
-    frame(ev("turn_started", "z1", -30 * MIN, { startedAt: at(-30 * MIN) }), OTHER),
-    frame(ev("turn_completed", "z1", -29 * MIN), OTHER),
+    frame(ev("turn_started", "z1", -10 * MIN, { startedAt: at(-10 * MIN) }), OTHER),
+    frame(ev("turn_completed", "z1", -9 * MIN), OTHER),
   ];
   buzz.push(records, [{ agent: AGENT, turnId: "t1", state: "working" }]);
   const rows = text(page(buzz));
   assert.match(rows, /Scout/);
+  assert.match(rows, /spark-glm-nothink/, "configured underlying model is shown on the fleet overview");
+  assert.match(rows, /Goose/, "clean harness label is shown");
   assert.match(rows, new RegExp(`Agent ${OTHER.slice(0, 8)}`), "an agent Buzz does not name is shown by its key");
   assert.ok(rows.indexOf("Scout") < rows.indexOf(`Agent ${OTHER.slice(0, 8)}`), "the busy one first");
   assert.match(rows, /Working/);
-  assert.match(rows, /Doing now Bash · npm\b/);
+  assert.match(rows, /Bash · npm\b/);
   assert.doesNotMatch(rows, /npm test/, "the arguments of a command are never shown");
-  assert.match(rows, /Turns today 1/);
-  assert.match(rows, /Commands run 1/);
+  assert.match(rows, /1 turn/);
+  assert.match(rows, /1 cmds/);
   assert.match(rows, /Idle/);
   assert.match(rows, /Listening to your agents/);
   assert.match(rows, /never sent anywhere/);
@@ -212,9 +221,9 @@ test("nothing from a command's arguments or settings reaches the page, however t
   hidden.forEach(([command, pattern], index) => {
     records.push(call(`c${index}`, -1000 + index, command));
     buzz.push([...records], [{ agent: AGENT, turnId: "t1", state: "working" }]);
-    const doing = text(find(page(buzz), (node) => node.props?.className === "megatech-agent-stats__task"));
-    assert.match(doing, /^Doing now/, command);
-    assert.doesNotMatch(doing.replace(/^Doing now/, ""), pattern, `${command} reached the page as: ${doing}`);
+    const doing = text(find(page(buzz), (node) => node.props?.className === "megatech-fleet__doing"));
+    assert.match(doing, /^Command/, command);
+    assert.doesNotMatch(doing.replace(/^Command/, ""), pattern, `${command} reached the page as: ${doing}`);
     assert.doesNotMatch(text(page(buzz)), /s3cr3t|hunter2|\/etc\/secret|--token/, command);
   });
   buzz.dispose();
@@ -351,7 +360,7 @@ test("a saved host filter is kept while no rows have loaded yet", () => {
 });
 
 test("an agent's detail: the tools count is a button, the conversation opens through Buzz, and a search lists calls of several turns", async () => {
-  const buzz = fakeBuzz({ names: [{ pubkey: AGENT, name: "Scout", place: "here" }] });
+  const buzz = fakeBuzz({ names: [{ pubkey: AGENT, name: "Scout", place: "here", type: "buzz.codex/codex", config: { model: "gpt-6-astra" } }] });
   plugin.apply(buzz.ctx);
   const now = Date.now();
   const at = (offset) => new Date(now + offset).toISOString();
@@ -368,10 +377,10 @@ test("an agent's detail: the tools count is a button, the conversation opens thr
     call("t2", -4 * MIN + 1, "c", "npm test"),
     frame(ev("turn_completed", "t2", -3 * MIN, { payload: { outcome: "completed" } })),
   ]);
-  // The fleet page with Scout selected; in its detail, turn t2 open and "git" in the search box.
-  seeds = [AGENT, undefined, undefined, undefined, `${AGENT}:t2`, undefined, "git"];
-  const detail = buzz.registered.pages.find((entry) => entry.id === "fleet").component({});
+  const detail = page(buzz, { initialAgent: AGENT, initialTab: "turns", initialOpen: `${AGENT}:t2` });
   const shown = text(detail);
+  assert.match(shown, /gpt-6-astra/);
+  assert.match(shown, /Harness: Codex/);
   const tools = find(detail, (node) => node.props?.["data-tools"] === `${AGENT}:t2`);
   assert.equal(tools.type, "button");
   assert.equal(text(tools), "2 tools");
@@ -381,8 +390,14 @@ test("an agent's detail: the tools count is a button, the conversation opens thr
   open.props.onClick();
   await Promise.resolve();
   assert.deepEqual(buzz.opened, [[{ version: 1, kind: "conversation", scope: { viewer: "ef".repeat(32), communityOrigin: "wss://relay.example" }, channelId: cid, messageId: root, threadRootId: root }, { focus: "preserve" }]]);
-  const hits = find(detail, (node) => node.props?.className === "megatech-fleet__calls megatech-fleet__hits");
+  // In the Tool calls tab, searching "git" matches one call in each of two turns.
+  const callsTab = page(buzz, { initialAgent: AGENT, initialTab: "calls", initialQuery: "git" });
+  const hits = find(callsTab, (node) => node.props?.className === "megatech-fleet__calls megatech-fleet__hits");
   assert.equal(hits.children.flat().length, 2, "git matches one call in each of two turns");
+  // With an empty search query, recent calls are shown immediately.
+  const defaultCalls = page(buzz, { initialAgent: AGENT, initialTab: "calls", initialQuery: "" });
+  const recentHits = find(defaultCalls, (node) => node.props?.className === "megatech-fleet__calls megatech-fleet__hits");
+  assert.equal(recentHits.children.flat().length, 3, "empty search lists recent tool calls");
   assert.doesNotMatch(shown, /git status|--all|npm test/, "never the arguments");
   assert.doesNotMatch(shown, /shown only for turns seen since Buzz opened/);
   buzz.dispose();
@@ -400,9 +415,7 @@ test("the running turn's calls are listed once, under Live turn; its row in Turn
     ],
     [{ agent: AGENT, turnId: "t1", state: "working" }],
   );
-  // Scout selected, and in its detail the running turn's row opened.
-  seeds = [AGENT, undefined, undefined, undefined, `${AGENT}:t1`];
-  const detail = buzz.registered.pages.find((entry) => entry.id === "fleet").component({});
+  const detail = page(buzz, { initialAgent: AGENT, initialTab: "turns", initialOpen: `${AGENT}:t1` });
   const shown = text(detail);
   assert.equal(shown.match(/Live turn/g).length, 2, "the heading, and the pointer in the turn's row");
   assert.match(shown, /In progress, see Live turn\./);
@@ -424,9 +437,7 @@ test("an older concurrent running turn keeps its own calls when opened", () => {
     ],
     [{ agent: AGENT, turnId: "t2", state: "working" }, { agent: AGENT, turnId: "t1", state: "working" }],
   );
-  // Scout selected, and in its detail the running turn's row opened.
-  seeds = [AGENT, undefined, undefined, undefined, `${AGENT}:t1`];
-  const detail = buzz.registered.pages.find((entry) => entry.id === "fleet").component({});
+  const detail = page(buzz, { initialAgent: AGENT, initialTab: "turns", initialOpen: `${AGENT}:t1` });
   const shown = text(detail);
   assert.equal(shown.match(/Live turn/g).length, 1);
   assert.doesNotMatch(shown, /In progress, see Live turn\./);
@@ -435,7 +446,7 @@ test("an older concurrent running turn keeps its own calls when opened", () => {
   buzz.dispose();
 });
 
-test("an opened turn shows what its frames said, and the detail shows the agent's numbers for today and seven days", () => {
+test("an opened turn shows what its frames said, and the Metrics tab shows today and seven days", () => {
   const buzz = fakeBuzz({ names: [{ pubkey: AGENT, name: "Scout", place: "here" }] });
   plugin.apply(buzz.ctx);
   const now = Date.now();
@@ -445,10 +456,30 @@ test("an opened turn shows what its frames said, and the detail shows the agent'
     frame({ kind: "turn_started", turnId: "t1", seq: 1, channelId: null, timestamp: at(-5 * MIN), startedAt: at(-5 * MIN) }),
     frame({ kind: "turn_error", turnId: "t1", seq: 2, channelId: null, timestamp: at(-3 * MIN), payload: { error: "API Error: 429 too many requests", dash: d } }),
   ]);
-  seeds = [AGENT, undefined, undefined, undefined, `${AGENT}:t1`];
-  const shown = text(buzz.registered.pages.find((entry) => entry.id === "fleet").component({}));
-  for (const part of [/Model claude-opus-5-5/, /Tokens in 12,000/, /Tokens out 400/, /Cache read \/ write 9,000 \/ 0/, /Messages posted 2/, /Retried model calls 3 \(2 rate limited\)/, /Duration 2m 00s/, /Fail · gateway 429/, /API Error: 429 too many requests/, /Summary Tried the deploy/]) assert.match(shown, part);
-  for (const part of [/Turns 1 1/, /Fail rate 100% 100%/, /Tool calls per turn 3\.0 3\.0/, /Gateway errors 1 1/, /Tokens in \/ out 12,000 \/ 400/]) assert.match(shown, part);
+  const turnsShown = text(page(buzz, { initialAgent: AGENT, initialTab: "turns", initialOpen: `${AGENT}:t1` }));
+  for (const part of [/Model claude-opus-5-5/, /Tokens in 12,000/, /Tokens out 400/, /Cache read \/ write 9,000 \/ 0/, /Messages posted 2/, /Retried model calls 3 \(2 rate limited\)/, /Duration 2m 00s/, /Fail · gateway 429/, /API Error: 429 too many requests/, /Summary Tried the deploy/]) assert.match(turnsShown, part);
+  const metricsShown = text(page(buzz, { initialAgent: AGENT, initialTab: "metrics" }));
+  for (const part of [/Turns 1 1/, /Fail rate 100% 100%/, /Tool calls per turn 3\.0 3\.0/, /Gateway errors 1 1/, /Tokens in \/ out 12,000 \/ 400/]) assert.match(metricsShown, part);
+  const failTabShown = text(page(buzz, { initialAgent: AGENT, initialTab: "failures" }));
+  assert.match(failTabShown, /Fail · gateway 429/);
+  buzz.dispose();
+});
+
+test("avatars resolve through session.media when available, and fall back to initials instead of broken images", () => {
+  const buzz = fakeBuzz({
+    names: [
+      { pubkey: AGENT, name: "Opus", place: "here", picture: "https://buzz.pagodatechnology.com/media/abc.png" },
+      { pubkey: OTHER, name: "NoAuth", place: "here", picture: "https://buzz.pagodatechnology.com/media/private.png" },
+    ],
+    media: (url, size) => (url.includes("abc") ? `buzz-media://signed/${size}/abc.thumb.jpg` : undefined),
+  });
+  plugin.apply(buzz.ctx);
+  const tree = page(buzz);
+  const opusImg = find(tree, (n) => n.type === "img" && n.props?.src === "buzz-media://signed/small/abc.thumb.jpg");
+  assert.ok(opusImg, "relay media avatar is resolved through session.media(url, 'small')");
+  assert.equal(typeof opusImg.props.onError, "function", "img has onError fallback handler");
+  const rawImg = find(tree, (n) => n.type === "img" && n.props?.src?.includes("private.png"));
+  assert.equal(rawImg, undefined, "unresolvable relay media falls back to initials rather than broken <img>");
   buzz.dispose();
 });
 
